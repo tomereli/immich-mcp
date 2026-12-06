@@ -1028,7 +1028,8 @@ async def immich_get_video_clip(
     The rotation a phone stores as a flag is applied to the pixels, the same way
     the frames tool applies it, so a vertical greeting comes back standing up.
 
-    The answer is capped at MCP_VIDEO_CLIP_MAX_MB (20 by default). Over the cap it
+    The FILE is capped at MCP_VIDEO_CLIP_MAX_MB (20 by default); the answer that
+    carries it, as base64, is about a third larger. Over the cap it
     refuses and says how big the clip was and what height would fit; a shorter
     window or a lower max_height is the way through.
 
@@ -1091,27 +1092,36 @@ async def immich_get_video_clip(
                     "ffmpeg is not installed in this container. Rebuild the image - the "
                     "Dockerfile installs it."
                 ))]
+            except asyncio.TimeoutError:
+                return [TextContent(type="text", text=(
+                    f"Cutting {hi - lo:.0f}s at {n}p took longer than ten minutes and was "
+                    "stopped. Ask for a shorter window or a lower max_height."
+                ))]
             if code != 0 or not os.path.exists(path):
                 raise RuntimeError((err or b"").decode(errors="replace")[-300:]
                                    or "ffmpeg made no clip")
             size = os.path.getsize(path)
-            cap = VIDEO_CLIP_MAX_MB * 1024 * 1024
-            if size > cap:
-                fits = max(144, int(n * (cap / size) ** 0.5) // 2 * 2)
-                return [TextContent(type="text", text=(
-                    f"This window ({hi - lo:.1f}s) is {size / 1048576:.1f} MB at {n}p, over "
-                    f"the {VIDEO_CLIP_MAX_MB:.0f} MB cap for one answer. At max_height={fits} "
-                    f"it is about {VIDEO_CLIP_MAX_MB * 0.9:.0f} MB or less; or ask for a "
-                    "shorter window and join the pieces."
-                ))]
-            out_probe = await _run([
+            code_p, out_p, _ = await _run([
                 "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path
             ], timeout=60.0)
+            streams = json.loads(out_p or b"{}").get("streams") or []
+            v = next((s for s in streams if s.get("codec_type") == "video"), {})
+            short = min(v.get("width") or n, v.get("height") or n)
+            cap = VIDEO_CLIP_MAX_MB * 1024 * 1024
+            if size > cap:
+                # From the clip's real short edge, not the one asked for: a 720p
+                # source asked at 1080 came out 720, and a suggestion above that
+                # would make the same clip again.
+                fits = max(144, int(short * (cap / size) ** 0.5 * 0.9) // 2 * 2)
+                return [TextContent(type="text", text=(
+                    f"This window ({hi - lo:.1f}s) is {size / 1048576:.1f} MB at {short}p, over "
+                    f"the {VIDEO_CLIP_MAX_MB:g} MB cap. Try max_height={fits}, which should "
+                    "come in under it but is not promised, or a shorter window and join "
+                    "the pieces."
+                ))]
             with open(path, "rb") as fh:
                 data = fh.read()
 
-        streams = json.loads(out_probe[1] or b"{}").get("streams") or []
-        v = next((s for s in streams if s.get("codec_type") == "video"), {})
         has_sound = any(s.get("codec_type") == "audio" for s in streams)
         name = os.path.splitext(meta.get("originalFileName") or asset_id)[0]
         uri = f"immich://asset/{asset_id}/clip-{lo:.2f}-{hi:.2f}.mp4"
