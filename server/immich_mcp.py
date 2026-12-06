@@ -23,6 +23,8 @@ import logging
 import math
 import os
 import re
+import tempfile
+import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Optional
@@ -1728,6 +1730,135 @@ async def immich_search(
         return _error(exc)
 
 
+# --------------------------------------------------------------------------- what's new
+# What reached the library lately, by upload time - so a session that was not
+# there when an album was pulled can find out what came in, and where it went.
+
+WHATS_NEW_DEFAULT_DAYS = 7
+
+
+async def _search_all(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every asset /api/search/metadata has for `body`, across all its pages."""
+    found: List[Dict[str, Any]] = []
+    page: Optional[int] = 1
+    while page:
+        data = await _post_json("/api/search/metadata",
+                                {**body, "page": page, "size": IMMICH_SEARCH_PAGE_MAX})
+        result = data.get("assets") or {}
+        found.extend(result.get("items") or [])
+        page = page + 1 if result.get("nextPage") and result.get("items") else None
+    return found
+
+
+def _taken_range(assets: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+    taken = sorted(a.get("fileCreatedAt") for a in assets if a.get("fileCreatedAt"))
+    return {"taken_from": taken[0] if taken else None, "taken_to": taken[-1] if taken else None}
+
+
+@mcp.tool(
+    name="immich_whats_new",
+    annotations={
+        "title": "What was added to Immich lately, per album",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def immich_whats_new(
+    since: Annotated[Optional[str], Field(
+        description="ISO date or datetime. Assets UPLOADED to Immich after it are listed, "
+                    "whenever they were taken. Defaults to 7 days ago."
+    )] = None,
+    limit_per_album: Annotated[int, Field(
+        description="Max assets listed per album (1-200). The count is always the full one.",
+        ge=1, le=200,
+    )] = 50,
+) -> str:
+    """What was added to the library since a moment, grouped by the album it went into.
+
+    Call this first in a session that needs to know what changed - for example
+    after someone pulled a Google Photos album into Immich. It answers by upload
+    time, not by capture date: "13 photographs from 2013 were added to 'Masha 40 ·
+    from friends' yesterday" is one album group with count 13 and a taken range
+    in 2013.
+
+    Each asset has the shape immich_search returns, plus added_at (the upload
+    time) and the names of every album it is in. An asset in two albums appears
+    in both groups.
+
+    Returns:
+        str: JSON with schema
+        {
+          "since": str, "total": int,
+          "albums": [
+            {"album_id": str, "album_name": str, "count": int,
+             "taken_from": str|null, "taken_to": str|null,
+             "assets": [{...immich_search entry..., "added_at": str, "albums": [str]}]}
+          ],  (largest first)
+          "not_in_any_album": {"count": int, "taken_from", "taken_to", "assets": [...]}
+        }
+        A plain sentence instead when since is not an ISO date.
+    """
+    try:
+        if since and since.strip():
+            after = _search_time(since, "since", end_of_day=False)
+        else:
+            after = (datetime.now(timezone.utc) - timedelta(days=WHATS_NEW_DEFAULT_DAYS)
+                     ).isoformat().replace("+00:00", "Z")
+        added = await _search_all({"createdAfter": after, "withExif": True, "order": "desc"})
+
+        albums = await _get_json("/api/albums")
+        gate = asyncio.Semaphore(8)
+
+        async def members(album: Dict[str, Any]) -> set:
+            if not album.get("assetCount") or not added:
+                return set()
+            async with gate:
+                found = await _search_all({"albumIds": [album.get("id")], "createdAfter": after})
+            return {a.get("id") for a in found}
+
+        held = await asyncio.gather(*(members(a) for a in albums))
+        names: Dict[str, List[str]] = {}
+        for album, ids in zip(albums, held):
+            for asset_id in ids:
+                names.setdefault(asset_id, []).append(album.get("albumName"))
+
+        def entry(asset: Dict[str, Any]) -> Dict[str, Any]:
+            return {**_summarise(asset), "added_at": asset.get("createdAt"),
+                    "albums": names.get(asset.get("id"), [])}
+
+        by_id = {a.get("id"): a for a in added}
+        groups = []
+        for album, ids in zip(albums, held):
+            assets = [by_id[i] for i in ids if i in by_id]
+            if not assets:
+                continue
+            assets.sort(key=lambda a: a.get("createdAt") or "", reverse=True)
+            groups.append({
+                "album_id": album.get("id"),
+                "album_name": album.get("albumName"),
+                "count": len(assets),
+                **_taken_range(assets),
+                "assets": [entry(a) for a in assets[:limit_per_album]],
+            })
+        groups.sort(key=lambda g: (-g["count"], g["album_name"] or ""))
+
+        loose = [a for a in added if a.get("id") not in names]
+        loose.sort(key=lambda a: a.get("createdAt") or "", reverse=True)
+        return json.dumps({
+            "since": after,
+            "total": len(added),
+            "albums": groups,
+            "not_in_any_album": {"count": len(loose), **_taken_range(loose),
+                                 "assets": [entry(a) for a in loose[:limit_per_album]]},
+        }, ensure_ascii=False, indent=1)
+    except SearchRefused as exc:
+        return str(exc)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
 # --------------------------------------------------------------------------- music
 # The soundtrack for a trailer whose pictures come from Immich. The music is not
 # in Immich: it is a folder of audio files mounted read-only at MUSIC_DIR.
@@ -2878,6 +3009,563 @@ if MCP_MODE == "full":
                               ensure_ascii=False, indent=1)
         except Exception as exc:  # noqa: BLE001
             return _error(exc)
+
+
+# --------------------------------------------------------------------------- google photos
+# Pulling a SHARED Google Photos album into Immich, on the Immich host's line.
+#
+# The server is internet-facing, so the URL a caller sends must never turn it
+# into a fetch-anything proxy. Every request this section makes - the share
+# link, each redirect hop, the paging call, each media download and each of
+# ITS hops - is checked against a fixed list of hosts before it is sent.
+# Redirects are followed here, one hop at a time, never by httpx.
+
+GOOGLE_SHARE_HOSTS = frozenset({"photos.app.goo.gl", "photos.google.com"})
+GOOGLE_ALBUM_HOST = "photos.google.com"
+GOOGLE_MEDIA_DOMAIN = "googleusercontent.com"
+GOOGLE_BATCH_URL = "https://photos.google.com/_/PhotosUi/data/batchexecute"
+GOOGLE_MAX_HOPS = 10
+GOOGLE_MAX_PAGES = 2000
+GOOGLE_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+GOOGLE_DEVICE_ID = "google-photos-shared-albums"
+# The key Google puts in an item's trailing dict when the item is a video.
+GOOGLE_VIDEO_KEY = "76647426"
+
+# Every synced album, so a call without a url re-syncs them all. /models is the
+# volume the container already keeps across rebuilds.
+GOOGLE_SYNC_STATE = os.environ.get("GOOGLE_SYNC_STATE", "").strip() or "/models/google-albums.json"
+# How long one call waits for its sync before handing back a job id instead.
+GOOGLE_SYNC_WAIT_SECONDS = float(os.environ.get("GOOGLE_SYNC_WAIT_SECONDS", "45"))
+GOOGLE_SYNC_PARALLEL = 4
+UPLOAD_TIMEOUT = httpx.Timeout(900.0, connect=30.0)
+
+# Tests put an httpx.MockTransport here; nothing else does.
+_google_transport: Optional[httpx.AsyncBaseTransport] = None
+
+_DS1_RE = re.compile(r"AF_initDataCallback\(\{key: 'ds:1',.*?data:(.*?), sideChannel: \{\}\}\);",
+                     re.S)
+_SHARE_PATH_RE = re.compile(r"^/share/([A-Za-z0-9_-]+)")
+_DISPOSITION_RE = re.compile(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)\"?", re.I)
+
+
+class GoogleRefused(Exception):
+    """A URL this server will not fetch, or a page it could not read."""
+
+
+def _wiz(html: str, key: str) -> Optional[str]:
+    m = re.search(r'"%s":"((?:[^"\\]|\\.)*)"' % re.escape(key), html)
+    return json.loads('"%s"' % m.group(1)) if m else None
+
+
+def _host_allowed(url: httpx.URL, kind: str) -> bool:
+    """kind: "share" (the link and its hops), "album" (photos.google.com only),
+    "media" (any *.googleusercontent.com). https on the default port, no
+    credentials in the URL."""
+    if url.scheme != "https" or url.userinfo or url.port not in (None, 443):
+        return False
+    host = (url.host or "").lower().rstrip(".")
+    if kind == "share":
+        return host in GOOGLE_SHARE_HOSTS
+    if kind == "album":
+        return host == GOOGLE_ALBUM_HOST
+    return host.endswith("." + GOOGLE_MEDIA_DOMAIN)
+
+
+def _guard_share_url(url: str) -> httpx.URL:
+    """The url a caller sent, or GoogleRefused before anything is fetched."""
+    try:
+        parsed = httpx.URL((url or "").strip())
+    except Exception:  # noqa: BLE001 - any unparseable string is refused the same way
+        parsed = None
+    if parsed is None or not _host_allowed(parsed, "share"):
+        raise GoogleRefused(
+            f"Refused: {url!r} is not a Google Photos share link. This tool fetches only "
+            "https://photos.app.goo.gl/... or https://photos.google.com/share/... links."
+        )
+    return parsed
+
+
+def _google_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(120.0, connect=30.0), follow_redirects=False,
+        transport=_google_transport,
+        headers={"User-Agent": GOOGLE_USER_AGENT, "Accept-Language": "en"},
+    )
+
+
+async def _google_send(client: httpx.AsyncClient, method: str, url: Any, kind: str,
+                       final_kind: Optional[str] = None, **kwargs: Any) -> httpx.Response:
+    """One request, its redirects followed by hand with every hop's host checked
+    BEFORE it is requested. The response is streamed: the caller reads and closes it."""
+    target = httpx.URL(url) if not isinstance(url, httpx.URL) else url
+    for _ in range(GOOGLE_MAX_HOPS):
+        if not _host_allowed(target, kind):
+            raise GoogleRefused(
+                f"Refused: the request led to {target.host or str(target)!r}, which is not a "
+                "Google Photos address. Nothing was fetched from it."
+            )
+        resp = await client.send(client.build_request(method, target, **kwargs), stream=True)
+        if resp.has_redirect_location:
+            await resp.aclose()
+            target = target.join(resp.headers["location"])
+            if resp.status_code == 303 or (resp.status_code in (301, 302) and method == "POST"):
+                method = "GET"
+                kwargs = {k: v for k, v in kwargs.items() if k not in ("data", "content", "files")}
+            continue
+        if final_kind and not _host_allowed(target, final_kind):
+            await resp.aclose()
+            raise GoogleRefused(
+                f"Refused: the link ended at {target.host!r}, not at a shared album on "
+                f"{GOOGLE_ALBUM_HOST}."
+            )
+        if resp.status_code >= 400:
+            await resp.aclose()
+            raise GoogleRefused(f"Google answered HTTP {resp.status_code} for {target.host}.")
+        return resp
+    raise GoogleRefused(f"Refused: more than {GOOGLE_MAX_HOPS} redirects.")
+
+
+async def _google_text(client: httpx.AsyncClient, method: str, url: Any, kind: str,
+                       final_kind: Optional[str] = None, **kwargs: Any) -> tuple:
+    resp = await _google_send(client, method, url, kind, final_kind, **kwargs)
+    try:
+        await resp.aread()
+        return resp.text, resp.url
+    finally:
+        await resp.aclose()
+
+
+def _parse_google_item(raw: Any) -> Optional[Dict[str, Any]]:
+    """One entry of an album listing, or None for one without the fields a sync needs."""
+    try:
+        gid, base = str(raw[0]), str(raw[1][0])
+        taken = int(raw[2])
+        tz = int(raw[4] or 0) if len(raw) > 4 else 0
+        width, height = raw[1][1], raw[1][2]
+    except (IndexError, TypeError, ValueError):
+        return None
+    if not gid or not base:
+        return None
+    tail = raw[-1]
+    return {"google_id": gid, "base_url": base, "width": width, "height": height,
+            "taken_ms": taken, "tz_offset_ms": tz,
+            "video": isinstance(tail, dict) and GOOGLE_VIDEO_KEY in tail}
+
+
+def _parse_share_page(html: str) -> Dict[str, Any]:
+    """The first page of a shared album, out of its HTML: items, the next-page
+    token, the title, and the two session values the paging call needs."""
+    m = _DS1_RE.search(html)
+    if not m:
+        raise GoogleRefused("The share page carried no album data. The link may be private, "
+                            "expired, or not an album.")
+    data = json.loads(m.group(1))
+    meta = data[3] if len(data) > 3 and isinstance(data[3], list) else []
+    return {
+        "items": [i for i in (_parse_google_item(r) for r in data[1] or []) if i],
+        "token": data[2] if len(data) > 2 else None,
+        "title": meta[1] if len(meta) > 1 and isinstance(meta[1], str) else None,
+        "f_sid": _wiz(html, "FdrFJe"),
+        "bl": _wiz(html, "cfb2h"),
+    }
+
+
+def _parse_batchexecute(text: str) -> tuple:
+    """(items, next token) out of a snAcKc answer, plain or length-chunked."""
+    body = text[4:] if text.startswith(")]}'") else text
+    chunks: List[Any] = []
+    try:
+        chunks.append(json.loads(body))
+    except ValueError:
+        for line in body.splitlines():
+            line = line.strip()
+            if line.startswith("["):
+                try:
+                    chunks.append(json.loads(line))
+                except ValueError:
+                    continue
+    for chunk in chunks:
+        for entry in chunk if isinstance(chunk, list) else []:
+            if (isinstance(entry, list) and len(entry) > 2 and entry[0] == "wrb.fr"
+                    and entry[1] == "snAcKc" and isinstance(entry[2], str)):
+                payload = json.loads(entry[2])
+                items = [i for i in (_parse_google_item(r) for r in payload[1] or []) if i]
+                return items, payload[2] if len(payload) > 2 else None
+    raise GoogleRefused("Google's next-page answer carried no album data.")
+
+
+async def _google_list(client: httpx.AsyncClient, url: str) -> Dict[str, Any]:
+    """Every item of a shared album: {google_album_id, key, title, share_url, items}."""
+    html, final = await _google_text(client, "GET", _guard_share_url(url), "share", "album")
+    m = _SHARE_PATH_RE.match(final.path)
+    key = final.params.get("key")
+    if not m or not key:
+        raise GoogleRefused("The link did not lead to a shared album (/share/<id>?key=...).")
+    album = m.group(1)
+    page = _parse_share_page(html)
+    seen: Dict[str, Dict[str, Any]] = {i["google_id"]: i for i in page["items"]}
+    token, pages = page["token"], 1
+    while token and pages < GOOGLE_MAX_PAGES:
+        params = {"rpcids": "snAcKc", "source-path": f"/share/{album}", "hl": "en"}
+        if page["f_sid"]:
+            params["f.sid"] = page["f_sid"]
+        if page["bl"]:
+            params["bl"] = page["bl"]
+        f_req = json.dumps([[["snAcKc", json.dumps([album, token, None, key]), None, "generic"]]])
+        text, _ = await _google_text(client, "POST", GOOGLE_BATCH_URL, "album", params=params,
+                                     data={"f.req": f_req})
+        items, next_token = _parse_batchexecute(text)
+        for item in items:
+            seen.setdefault(item["google_id"], item)
+        token = next_token if next_token != token else None
+        pages += 1
+    return {"google_album_id": album, "key": key, "title": page["title"],
+            "share_url": str(final), "items": list(seen.values())}
+
+
+def _google_when(item: Dict[str, Any]) -> str:
+    """The capture instant, written in the offset Google recorded with it."""
+    try:
+        tz = timezone(timedelta(milliseconds=item["tz_offset_ms"]))
+    except (ValueError, OverflowError):
+        tz = timezone.utc
+    return datetime.fromtimestamp(item["taken_ms"] / 1000, tz).isoformat()
+
+
+def _utc_z(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+async def _immich_same_moment(item: Dict[str, Any]) -> Optional[str]:
+    """An asset of the same type taken within a second of the item, if Immich has one."""
+    at = datetime.fromtimestamp(item["taken_ms"] / 1000, timezone.utc)
+    data = await _post_json("/api/search/metadata", {
+        "takenAfter": _utc_z(at - timedelta(seconds=1)),
+        "takenBefore": _utc_z(at + timedelta(seconds=1)),
+        "type": "VIDEO" if item["video"] else "IMAGE",
+        "size": 1,
+    })
+    items = (data.get("assets") or {}).get("items") or []
+    return items[0].get("id") if items else None
+
+
+def _download_name(resp: httpx.Response, item: Dict[str, Any]) -> tuple:
+    mime = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if not mime or mime == "application/octet-stream":
+        mime = "video/mp4" if item["video"] else "image/jpeg"
+    m = _DISPOSITION_RE.search(resp.headers.get("content-disposition") or "")
+    name = os.path.basename(m.group(1).strip()) if m else ""
+    name = re.sub(r"[^\w.\- ]", "_", name).strip(" .")
+    if not name:
+        ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/heic": ".heic",
+               "image/gif": ".gif", "image/webp": ".webp", "video/mp4": ".mp4",
+               "video/quicktime": ".mov"}.get(mime, ".mp4" if item["video"] else ".jpg")
+        name = f"gphotos-{item['google_id'][:24]}{ext}"
+    return name, mime
+
+
+async def _google_download(client: httpx.AsyncClient, item: Dict[str, Any], path: str) -> tuple:
+    """Stream one item's original to `path`: (sha1 hex, filename, mime)."""
+    url = item["base_url"] + ("=dv" if item["video"] else "=d")
+    resp = await _google_send(client, "GET", url, "media")
+    sha = hashlib.sha1()
+    try:
+        with open(path, "wb") as fh:
+            async for chunk in resp.aiter_bytes():
+                sha.update(chunk)
+                fh.write(chunk)
+        name, mime = _download_name(resp, item)
+    finally:
+        await resp.aclose()
+    return sha.hexdigest(), name, mime
+
+
+async def _immich_upload_file(path: str, name: str, mime: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    when = _google_when(item)
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT) as client:
+            with open(path, "rb") as fh:
+                resp = await client.post(
+                    f"{IMMICH_URL}/api/assets", headers=_headers(),
+                    files={"assetData": (name, fh, mime)},
+                    data={"deviceId": GOOGLE_DEVICE_ID,
+                          "deviceAssetId": f"gphotos-{item['google_id'][:24]}",
+                          "fileCreatedAt": when, "fileModifiedAt": when},
+                )
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        raise ImmichDown(str(exc)) from exc
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _sync_state_load() -> Dict[str, Any]:
+    try:
+        with open(GOOGLE_SYNC_STATE, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except FileNotFoundError:
+        return {"albums": {}}
+    state.setdefault("albums", {})
+    return state
+
+
+def _sync_state_save(state: Dict[str, Any]) -> None:
+    folder = os.path.dirname(GOOGLE_SYNC_STATE) or "."
+    os.makedirs(folder, exist_ok=True)
+    tmp = GOOGLE_SYNC_STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False)
+    os.replace(tmp, GOOGLE_SYNC_STATE)
+
+
+async def _immich_album(name: Optional[str], remembered_id: Optional[str],
+                        google_title: Optional[str]) -> tuple:
+    """(album id, album name): the one named, else the one this album synced into
+    before, else one called after the Google album - found, or created."""
+    if not name and remembered_id:
+        try:
+            got = await _get_json(f"/api/albums/{remembered_id}", params={"withoutAssets": "true"})
+            return got.get("id"), got.get("albumName")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (400, 404):
+                raise
+    wanted = (name or google_title or "").strip()
+    if not wanted:
+        raise GoogleRefused("The Google album has no title; pass album_name.")
+    for album in await _get_json("/api/albums"):
+        if (album.get("albumName") or "").strip().casefold() == wanted.casefold():
+            return album.get("id"), album.get("albumName")
+    made = await _post_json("/api/albums", {"albumName": wanted})
+    return made.get("id"), made.get("albumName")
+
+
+async def _sync_google_album(url: str, album_name: Optional[str],
+                             progress: Dict[str, Any]) -> Dict[str, Any]:
+    """Pull one shared album into Immich and mirror it into an album. Additive:
+    nothing in Immich is removed. An item matched or uploaded once is remembered
+    by its Google id and never looked at again."""
+    state = _sync_state_load()
+    progress.update({"stage": "listing", "url": url})
+    async with _google_client() as google:
+        listing = await _google_list(google, url)
+        entry = state["albums"].get(listing["google_album_id"]) or {}
+        known: Dict[str, str] = dict(entry.get("items") or {})
+        album_id, resolved = await _immich_album(album_name, entry.get("album_id"),
+                                                 listing["title"])
+
+        items = listing["items"]
+        already, uploaded, new_ids, failed = 0, 0, [], []
+        progress.update({"stage": "syncing", "album_name": resolved,
+                         "google_items": len(items), "done": 0})
+        gate = asyncio.Semaphore(GOOGLE_SYNC_PARALLEL)
+
+        async def one(item: Dict[str, Any]) -> None:
+            nonlocal already, uploaded
+            gid = item["google_id"]
+            if gid in known:
+                already += 1
+                return
+            async with gate:
+                found = await _immich_same_moment(item)
+                if found:
+                    known[gid] = found
+                    already += 1
+                    return
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "item")
+                    sha, name, mime = await _google_download(google, item, path)
+                    check = await _post_json("/api/assets/bulk-upload-check",
+                                             {"assets": [{"id": gid, "checksum": sha}]})
+                    verdict = (check.get("results") or [{}])[0]
+                    if verdict.get("action") == "reject" and verdict.get("assetId"):
+                        known[gid] = verdict["assetId"]
+                        already += 1
+                        return
+                    created = await _immich_upload_file(path, name, mime, item)
+                known[gid] = created.get("id")
+                if created.get("status") == "duplicate":
+                    already += 1
+                else:
+                    uploaded += 1
+                    new_ids.append(created.get("id"))
+
+        async def guarded(item: Dict[str, Any]) -> None:
+            try:
+                await one(item)
+            except ImmichDown:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one item must not lose the album
+                failed.append({"google_id": item["google_id"],
+                               "error": str(exc) if isinstance(exc, GoogleRefused) else _error(exc)})
+            finally:
+                progress["done"] = progress.get("done", 0) + 1
+
+        try:
+            await asyncio.gather(*(guarded(i) for i in items))
+        finally:
+            state["albums"][listing["google_album_id"]] = {
+                "url": url, "share_url": listing["share_url"], "google_title": listing["title"],
+                "album_id": album_id, "album_name": resolved,
+                "last_synced_at": datetime.now(timezone.utc).isoformat(), "items": known,
+            }
+            _sync_state_save(state)
+
+    progress["stage"] = "filing"
+    ids = [known[i["google_id"]] for i in items if known.get(i["google_id"])]
+    for start in range(0, len(ids), 500):
+        await _request("PUT", f"/api/albums/{album_id}/assets", json={"ids": ids[start:start + 500]})
+    album = await _get_json(f"/api/albums/{album_id}", params={"withoutAssets": "true"})
+    result = {
+        "album_id": album_id, "album_name": resolved,
+        "google_items": len(items), "already_in_immich": already, "uploaded": uploaded,
+        "album_count": album.get("assetCount"), "new_asset_ids": new_ids,
+    }
+    if failed:
+        result["failed"] = failed
+    return result
+
+
+_sync_jobs: Dict[str, Dict[str, Any]] = {}
+_sync_lock = asyncio.Lock()
+SYNC_JOBS_KEPT = 20
+
+
+def _job_view(job: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in job.items() if k != "task"}
+
+
+def _start_sync_job(urls: List[str], album_name: Optional[str],
+                    remembered: bool = False) -> Dict[str, Any]:
+    """A sync running on the server's own loop, one at a time, outliving the call.
+    A re-sync of the remembered albums answers {"albums": [...]}, however many."""
+    job: Dict[str, Any] = {"job_id": uuid.uuid4().hex[:12], "status": "queued",
+                           "urls": urls, "started_at": datetime.now(timezone.utc).isoformat(),
+                           "progress": {}, "result": None, "error": None}
+
+    async def run() -> None:
+        async with _sync_lock:
+            job["status"] = "running"
+            try:
+                results = []
+                for url in urls:
+                    results.append(await _sync_google_album(url, album_name, job["progress"]))
+                job["result"] = {"albums": results} if remembered else results[0]
+                job["status"] = "done"
+            except GoogleRefused as exc:
+                job["status"], job["error"] = "failed", str(exc)
+            except Exception as exc:  # noqa: BLE001 - reported through the status tool
+                job["status"], job["error"] = "failed", _error(exc)
+            finally:
+                job["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+    job["task"] = asyncio.get_running_loop().create_task(run())
+    _sync_jobs[job["job_id"]] = job
+    for stale in list(_sync_jobs)[:-SYNC_JOBS_KEPT]:
+        if _sync_jobs[stale]["status"] in ("done", "failed"):
+            del _sync_jobs[stale]
+    return job
+
+
+if MCP_MODE == "full":
+
+    @mcp.tool(
+        name="immich_sync_google_album",
+        annotations={"title": "Pull a shared Google Photos album into Immich",
+                     "readOnlyHint": False, "destructiveHint": False,
+                     "idempotentHint": True, "openWorldHint": True},
+    )
+    async def immich_sync_google_album(
+        url: Annotated[Optional[str], Field(
+            description="A shared album link: https://photos.app.goo.gl/... or "
+                        "https://photos.google.com/share/...?key=... Omit to re-sync every "
+                        "album synced before."
+        )] = None,
+        album_name: Annotated[Optional[str], Field(
+            description="The Immich album to mirror it into, found by name or created. "
+                        "Defaults to the album it synced into before, else the Google title."
+        )] = None,
+    ) -> str:
+        """Pull a SHARED Google Photos album into Immich and mirror it into an album.
+
+        Additive: what was deleted on the Google side stays in Immich, and nothing
+        is ever removed. An item counts as already in Immich when an asset of the
+        same type was taken within a second of it (nothing is downloaded), or when
+        the downloaded file's checksum is one Immich holds; otherwise it is
+        uploaded with its Google capture time. A second sync of an unchanged album
+        downloads and uploads nothing.
+
+        Only Google Photos addresses are fetched, every redirect included; any
+        other URL is refused before a request goes out.
+
+        A large album takes minutes. If the sync is not done within
+        GOOGLE_SYNC_WAIT_SECONDS the call returns a job_id; read it with
+        immich_sync_status.
+
+        Returns:
+            str: JSON {"album_id": str, "album_name": str, "google_items": int,
+                       "already_in_immich": int, "uploaded": int, "album_count": int,
+                       "new_asset_ids": [str], "failed": [{"google_id", "error"}] (only
+                       when some item failed), "job_id": str}
+                 or, without url, {"albums": [that, per remembered album], "job_id": str};
+                 or, still running, {"job_id": str, "status": "queued"|"running",
+                 "progress": {...}}; or a plain sentence of refusal.
+        """
+        try:
+            resync = not (url and url.strip())
+            if not resync:
+                _guard_share_url(url)
+                urls = [url.strip()]
+            else:
+                known = _sync_state_load()["albums"].values()
+                urls = [a["url"] for a in known if a.get("url")]
+                if not urls:
+                    return ("No Google album has been synced yet, so there is nothing to "
+                            "re-sync. Pass a shared album url.")
+                album_name = None
+            job = _start_sync_job(urls, album_name, remembered=resync)
+            await asyncio.wait({job["task"]}, timeout=GOOGLE_SYNC_WAIT_SECONDS)
+            if job["status"] == "done":
+                return json.dumps({**job["result"], "job_id": job["job_id"]},
+                                  ensure_ascii=False, indent=1)
+            if job["status"] == "failed":
+                return job["error"]
+            return json.dumps({"job_id": job["job_id"], "status": job["status"],
+                               "progress": job["progress"],
+                               "next": "Call immich_sync_status with this job_id."},
+                              ensure_ascii=False, indent=1)
+        except GoogleRefused as exc:
+            return str(exc)
+        except Exception as exc:  # noqa: BLE001
+            return _error(exc)
+
+    @mcp.tool(
+        name="immich_sync_status",
+        annotations={"title": "Status of Google Photos album syncs",
+                     "readOnlyHint": True, "destructiveHint": False,
+                     "idempotentHint": True, "openWorldHint": False},
+    )
+    async def immich_sync_status(
+        job_id: Annotated[Optional[str], Field(
+            description="A job_id from immich_sync_google_album. Omit for every recent job "
+                        "and every remembered album."
+        )] = None,
+    ) -> str:
+        """Read a Google album sync: queued, running (with progress), done (with the
+        same result immich_sync_google_album returns) or failed (with why).
+
+        Without job_id: every job since the server started, and every album that
+        a url-less immich_sync_google_album would re-sync.
+        """
+        if job_id:
+            job = _sync_jobs.get(job_id.strip())
+            if not job:
+                return (f"No sync job {job_id!r}. Jobs live in memory and are gone after a "
+                        "server restart; call immich_sync_status without job_id to list them.")
+            return json.dumps(_job_view(job), ensure_ascii=False, indent=1)
+        albums = [{k: v for k, v in a.items() if k != "items"} | {"items_known": len(a.get("items") or {})}
+                  for a in _sync_state_load()["albums"].values()]
+        return json.dumps({"jobs": [_job_view(j) for j in _sync_jobs.values()],
+                           "remembered_albums": albums}, ensure_ascii=False, indent=1)
 
 
 # --------------------------------------------------------------------------- transport

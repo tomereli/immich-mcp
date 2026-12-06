@@ -24,6 +24,9 @@
       # TRANSCRIBE_DEVICE: cuda   # with the graphics card given to the container
       # The soundtrack tools read music from here. Read-only: nothing writes to it.
       MUSIC_DIR: /music
+      # immich_sync_google_album remembers the albums it synced here, on the
+      # /models volume, so a call without a url can re-sync them all.
+      # GOOGLE_SYNC_STATE: /models/google-albums.json
     volumes:
       - ./immich-mcp-models:/models
       - ${MUSIC_FOLDER:-./music}:/music:ro
