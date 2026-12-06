@@ -236,3 +236,136 @@ def test_limit_is_bounded_like_the_other_list_tools(search):
     tool = asyncio.run(search.module.mcp.list_tools())
     schema = next(t for t in tool if t.name == "immich_search").inputSchema["properties"]
     assert schema["limit"]["default"] == 50 and schema["limit"]["maximum"] == 200
+
+
+# --------------------------------------------------------------------------- exclude_album_ids
+
+SHEETS = "5ee75ee7-0000-4000-8000-000000000001"
+PLACES = "5ee75ee7-0000-4000-8000-000000000002"
+
+
+def _library(immich, ranked: list, albums: dict, *, path: str = "/api/search/smart"):
+    """A fake Immich over one ordered result list and some albums.
+
+    A search body with albumIds is an album's contents; any other body is the
+    search, paged by page and size the way Immich pages it. Returns the list of
+    search bodies, so a test can see which pages were read."""
+    searches = []
+
+    def answer(body):
+        size, page = body.get("size", 250), body.get("page", 1)
+        if body.get("albumIds"):
+            members = [a for album in body["albumIds"] for a in albums[album]]
+        else:
+            searches.append(body)
+            members = ranked
+        start = (page - 1) * size
+        chunk = members[start:start + size]
+        more = str(page + 1) if start + size < len(members) else None
+        return _page(chunk, next_page=more)
+
+    immich.posts[path] = answer
+    if path != "/api/search/metadata":
+        immich.posts["/api/search/metadata"] = answer
+    for album in albums:
+        immich.gets["/api/albums/%s" % album] = (
+            lambda q, album=album: {"id": album, "albumName": album,
+                                    "assetCount": len(albums[album])})
+    return searches
+
+
+def _ids(said) -> list:
+    return [a["asset_id"] for a in said["assets"]]
+
+
+def test_assets_of_an_excluded_album_are_left_out(immich, search):
+    ranked = [_asset(1), _asset(2), _asset(3), _asset(4)]
+    _library(immich, ranked, {SHEETS: [_asset(1), _asset(3)]})
+
+    said = search(query="Romi", exclude_album_ids=[SHEETS])
+
+    assert _ids(said) == ["asset-2", "asset-4"]
+    assert said["count"] == 2 and said["has_more"] is False and said["next_offset"] is None
+
+
+def test_several_excluded_albums_are_all_left_out(immich, search):
+    ranked = [_asset(i) for i in range(1, 7)]
+    _library(immich, ranked, {SHEETS: [_asset(1)], PLACES: [_asset(2), _asset(5)]},
+             path="/api/search/metadata")
+
+    said = search(person=MASHA, exclude_album_ids=[SHEETS, PLACES])
+
+    assert _ids(said) == ["asset-3", "asset-4", "asset-6"]
+
+
+def test_a_page_full_of_excluded_assets_reads_the_next_page(immich, search):
+    sheets = [_asset(i) for i in range(1, 301)]
+    ranked = sheets + [_asset(1000 + i) for i in range(5)]
+    searches = _library(immich, ranked, {SHEETS: sheets})
+
+    said = search(query="Romi", limit=5, exclude_album_ids=[SHEETS])
+
+    assert _ids(said) == ["asset-%d" % (1000 + i) for i in range(5)]
+    assert len(searches) >= 2
+    assert said["has_more"] is False and said["next_offset"] is None
+
+
+def test_has_more_and_next_offset_describe_what_was_returned(immich, search):
+    # kept, out, kept, out, out, kept, kept: two kept, and more kept after them.
+    kept = {1, 3, 6, 7}
+    ranked = [_asset(i) for i in range(1, 8)]
+    _library(immich, ranked, {SHEETS: [a for a in ranked if int(a["id"][6:]) not in kept]})
+
+    first = search(query="Romi", limit=2, exclude_album_ids=[SHEETS])
+
+    assert _ids(first) == ["asset-1", "asset-3"]
+    assert first["count"] == 2 and first["has_more"] is True
+    second = search(query="Romi", limit=2, offset=first["next_offset"],
+                    exclude_album_ids=[SHEETS])
+    assert _ids(second) == ["asset-6", "asset-7"]
+    assert second["has_more"] is False and second["next_offset"] is None
+
+
+def test_no_has_more_when_only_excluded_assets_remain(immich, search):
+    ranked = [_asset(1), _asset(2), _asset(3), _asset(4)]
+    _library(immich, ranked, {SHEETS: [_asset(3), _asset(4)]})
+
+    said = search(query="Romi", limit=2, exclude_album_ids=[SHEETS])
+
+    assert _ids(said) == ["asset-1", "asset-2"]
+    assert said["has_more"] is False and said["next_offset"] is None
+
+
+def test_an_excluded_album_larger_than_one_immich_page_is_read_whole(immich, search):
+    sheets = [_asset(i) for i in range(1, 1201)]
+    ranked = [sheets[1100], _asset(5000)]
+    _library(immich, ranked, {SHEETS: sheets})
+
+    said = search(query="Romi", exclude_album_ids=[SHEETS])
+
+    assert _ids(said) == ["asset-5000"]
+
+
+def test_an_excluded_album_that_does_not_exist_is_a_sentence(immich, search):
+    _library(immich, [_asset(1)], {SHEETS: []})
+
+    said = search(query="Romi", exclude_album_ids=[SHEETS, PLACES])
+
+    assert isinstance(said, str) and "no album with id %r" % PLACES in said
+    assert not any(path == "/api/search/smart" for path, _ in immich.posted)
+
+
+def test_an_excluded_album_id_that_is_not_an_id_is_a_sentence(immich, search):
+    said = search(query="Romi", exclude_album_ids=["Masha 40 sheets"])
+
+    assert isinstance(said, str) and "'Masha 40 sheets' is not an album id" in said
+    assert immich.posted == [] and immich.seen == []
+
+
+def test_an_empty_exclude_list_is_the_plain_search(immich, search):
+    immich.posts["/api/search/metadata"] = lambda body: _page([_asset(1)], next_page=None)
+
+    said = search(exclude_album_ids=[])
+
+    assert _only_post(immich)[1] == {"withExif": True, "page": 1, "size": 50, "order": "desc"}
+    assert said["has_more"] is False and _ids(said) == ["asset-1"]
