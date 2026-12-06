@@ -28,7 +28,7 @@ def test_read_mode_registers_no_write_tool(load_server):
 def test_the_tree_has_the_tools_it_is_known_for():
     read = tree_tools.expected("read")
     assert {"immich_list_albums", "immich_get_image", "immich_get_video_clip",
-            "immich_get_video_frames", "immich_get_video_transcript",
+            "immich_get_video_frames", "immich_get_video_transcript", "immich_search",
             "music_search", "music_get_track"} <= read
     assert "immich_upload_image" in tree_tools.expected("full") - read
 

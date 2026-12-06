@@ -15,6 +15,7 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -26,12 +27,18 @@ sys.path.insert(0, str(OPS))
 class FakeImmich:
     """GET /api/assets/<id> is the JSON put in `assets`; GET
     /api/assets/<id>/original is the file put in `files`, with Range, the
-    way Immich serves it. Every request must carry the API key."""
+    way Immich serves it. Any other GET is answered by `gets[path](query)` and
+    a POST by `posts[path](body)`, each called with what the request carried;
+    `posted` records every POST as (path, body). Every request must carry the
+    API key."""
 
     def __init__(self, key: str):
         self.key = key
         self.assets: dict[str, dict] = {}
         self.files: dict[str, Path] = {}
+        self.gets: dict = {}
+        self.posts: dict = {}
+        self.posted: list[tuple[str, dict]] = []
         self.seen: list[str] = []
         fake = self
 
@@ -39,11 +46,29 @@ class FakeImmich:
             def log_message(self, *args):
                 pass
 
+            def do_POST(self):
+                fake.seen.append(self.path)
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if self.headers.get("x-api-key") != fake.key:
+                    return self._send(401, b'{"message":"no key"}', "application/json")
+                path = self.path.split("?")[0]
+                fake.posted.append((path, body))
+                if path in fake.posts:
+                    return self._send(200, json.dumps(fake.posts[path](body)).encode(),
+                                      "application/json")
+                return self._send(404, b"{}", "application/json")
+
             def do_GET(self):
                 fake.seen.append(self.path)
                 if self.headers.get("x-api-key") != fake.key:
                     return self._send(401, b'{"message":"no key"}', "application/json")
-                parts = self.path.split("?")[0].strip("/").split("/")
+                path, _, raw = self.path.partition("?")
+                if path in fake.gets:
+                    query = {k: v[0] for k, v in parse_qs(raw).items()}
+                    return self._send(200, json.dumps(fake.gets[path](query)).encode(),
+                                      "application/json")
+                parts = path.strip("/").split("/")
                 if parts[:2] == ["api", "assets"] and len(parts) == 3 and parts[2] in fake.assets:
                     return self._send(200, json.dumps(fake.assets[parts[2]]).encode(),
                                       "application/json")

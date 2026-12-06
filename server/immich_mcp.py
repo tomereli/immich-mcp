@@ -1445,6 +1445,208 @@ async def immich_list_recent_videos(
         return _error(exc)
 
 
+# --------------------------------------------------------------------------- search
+
+class AssetKind(str, Enum):
+    IMAGE = "image"
+    VIDEO = "video"
+
+
+# Immich's search endpoints take at most this many results in one page.
+IMMICH_SEARCH_PAGE_MAX = 1000
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+class SearchRefused(Exception):
+    """An argument this tool can answer only with a sentence, not a search."""
+
+
+def _search_time(value: Optional[str], name: str, end_of_day: bool) -> Optional[str]:
+    """An ISO date or datetime as the UTC instant Immich compares against.
+
+    A bare date in taken_before means "up to and including that day", so it
+    becomes the last millisecond of the day rather than its first.
+    """
+    if value is None or not value.strip():
+        return None
+    text = value.strip()
+    if _DATE_ONLY_RE.match(text):
+        text += "T23:59:59.999" if end_of_day else "T00:00:00"
+    parsed = _parse_ts(text)
+    if parsed is None:
+        raise SearchRefused(
+            f"{name}={value!r} is not an ISO date. Use 2007-04-01 or 2007-04-01T18:30:00Z."
+        )
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+async def _person_id(person: str) -> str:
+    """A person id, or the id of the one person Immich has by that name."""
+    if _UUID_RE.match(person):
+        return person
+    found = await _get_json("/api/search/person", params={"name": person, "withHidden": "true"})
+    named = [p for p in found or [] if p.get("id") and p.get("name")]
+    exact = [p for p in named if p["name"].strip().casefold() == person.casefold()]
+    candidates = exact or named
+    if len(candidates) == 1:
+        return candidates[0]["id"]
+    if not candidates:
+        raise SearchRefused(
+            f"Immich has no person named {person!r}. People are named in Immich's own "
+            "People page; pass the name exactly as it appears there, or a person id."
+        )
+    names = ", ".join(sorted({p["name"] for p in candidates}))
+    raise SearchRefused(
+        f"{person!r} matches more than one person in Immich: {names}. "
+        "Pass the full name or the person id."
+    )
+
+
+@mcp.tool(
+    name="immich_search",
+    annotations={
+        "title": "Search the Immich library by text, place, person and date",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def immich_search(
+    query: Annotated[Optional[str], Field(
+        description="Free text describing what is IN the picture - 'a volcano', 'a birthday "
+                    "cake', 'snow on a car'. Matched by Immich's CLIP model, in any "
+                    "language it handles. Results are ranked by how well they match."
+    )] = None,
+    country: Annotated[Optional[str], Field(
+        description="Country exactly as Immich stores it from reverse geocoding, e.g. "
+                    "'Guatemala', 'Czechia'."
+    )] = None,
+    city: Annotated[Optional[str], Field(
+        description="City exactly as Immich stores it, e.g. 'Prague'."
+    )] = None,
+    person: Annotated[Optional[str], Field(
+        description="A person's name as named in Immich's People page, or a person id."
+    )] = None,
+    taken_after: Annotated[Optional[str], Field(
+        description="ISO date or datetime; only assets taken at or after it."
+    )] = None,
+    taken_before: Annotated[Optional[str], Field(
+        description="ISO date or datetime; only assets taken before it. A bare date "
+                    "includes that whole day."
+    )] = None,
+    album_id: Annotated[Optional[str], Field(
+        description="Album id from immich_list_albums; only assets in that album."
+    )] = None,
+    type: Annotated[Optional[AssetKind], Field(  # noqa: A002 - the argument the issue names
+        description="'image' or 'video'."
+    )] = None,
+    limit: Annotated[int, Field(description="Max assets to return (1-200).", ge=1, le=200)] = 50,
+    offset: Annotated[int, Field(description="Assets to skip, for pagination.", ge=0)] = 0,
+) -> str:
+    """Find photographs and videos anywhere in the library, filed or not.
+
+    Every argument is optional and they combine: "the volcano in Guatemala" is
+    query="volcano", country="Guatemala"; "Masha in Prague" is person="Masha",
+    city="Prague"; "everything from April 2007" is taken_after="2007-04-01",
+    taken_before="2007-04-30".
+
+    With a query, results are ranked by how well they match it (CLIP), inside
+    whatever the other arguments allow. Without one, they come newest first.
+
+    country and city must match Immich's own strings. When a country Immich does
+    not know returns nothing, the answer carries a note listing the ones it does.
+
+    Each entry's asset_id feeds immich_get_image (photos) or
+    immich_get_video_frames (videos).
+
+    Returns:
+        str: JSON with schema
+        {
+          "ranked_by": "query"|"newest", "count": int, "offset": int,
+          "has_more": bool, "next_offset": int|null,
+          "assets": [
+            {"asset_id": str, "filename": str, "taken_at": str,
+             "taken_at_local": str|null, "days_ago": int, "type": "image"|"video",
+             "city", "state", "country": str|null, "latitude", "longitude": float|null}
+          ]
+        }
+        A plain sentence instead when a person name matches no one or several
+        people, or a date is not ISO.
+    """
+    try:
+        body: Dict[str, Any] = {"withExif": True}
+        text = (query or "").strip()
+        if text:
+            body["query"] = text
+        if country and country.strip():
+            body["country"] = country.strip()
+        if city and city.strip():
+            body["city"] = city.strip()
+        after = _search_time(taken_after, "taken_after", end_of_day=False)
+        before = _search_time(taken_before, "taken_before", end_of_day=True)
+        if after:
+            body["takenAfter"] = after
+        if before:
+            body["takenBefore"] = before
+        if album_id and album_id.strip():
+            body["albumIds"] = [album_id.strip()]
+        if type is not None:
+            body["type"] = "VIDEO" if type == AssetKind.VIDEO else "IMAGE"
+        if person and person.strip():
+            body["personIds"] = [await _person_id(person.strip())]
+
+        # Immich pages by page number. An offset on a page boundary is that page;
+        # any other offset reads from the start and drops what comes before it.
+        if offset % limit == 0:
+            body["page"], body["size"], skip = offset // limit + 1, limit, 0
+        elif offset + limit <= IMMICH_SEARCH_PAGE_MAX:
+            body["page"], body["size"], skip = 1, offset + limit, offset
+        else:
+            raise SearchRefused(
+                f"offset {offset} is not a multiple of limit {limit}, and past "
+                f"{IMMICH_SEARCH_PAGE_MAX} it has to be. Use the next_offset a previous "
+                "answer gave."
+            )
+
+        if text:
+            data = await _post_json("/api/search/smart", body)
+        else:
+            body["order"] = "desc"
+            data = await _post_json("/api/search/metadata", body)
+        result = data.get("assets") or {}
+        page = (result.get("items") or [])[skip:skip + limit]
+        has_more = bool(result.get("nextPage")) and len(page) == limit
+        answer: Dict[str, Any] = {
+            "ranked_by": "query" if text else "newest",
+            "count": len(page),
+            "offset": offset,
+            "has_more": has_more,
+            "next_offset": offset + len(page) if has_more else None,
+            "assets": [_summarise(a) for a in page],
+        }
+
+        if not page and offset == 0 and body.get("country"):
+            try:
+                known = await _get_json("/api/search/suggestions",
+                                        params={"type": "country", "includeNull": "false"})
+            except Exception:  # noqa: BLE001 - the hint is a nicety, the answer stands
+                known = None
+            if isinstance(known, list) and body["country"] not in known:
+                answer["note"] = (
+                    f"Immich has no country called {body['country']!r}. "
+                    f"The countries it knows: {', '.join(sorted(str(c) for c in known if c))}."
+                )
+        return json.dumps(answer, ensure_ascii=False, indent=1)
+    except SearchRefused as exc:
+        return str(exc)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
 # --------------------------------------------------------------------------- music
 # The soundtrack for a trailer whose pictures come from Immich. The music is not
 # in Immich: it is a folder of audio files mounted read-only at MUSIC_DIR.
