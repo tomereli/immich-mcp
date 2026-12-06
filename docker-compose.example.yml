@@ -22,8 +22,11 @@
       # below and held in memory only while it is being used.
       TRANSCRIBE_CACHE_DIR: /models
       # TRANSCRIBE_DEVICE: cuda   # with the graphics card given to the container
+      # The soundtrack tools read music from here. Read-only: nothing writes to it.
+      MUSIC_DIR: /music
     volumes:
       - ./immich-mcp-models:/models
+      - ${MUSIC_FOLDER:-./music}:/music:ro
     ports:
       - '3000:3000'
     depends_on:
