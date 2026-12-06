@@ -1505,6 +1505,67 @@ async def _person_id(person: str) -> str:
     )
 
 
+# Pages read while leaving excluded albums out: larger than any limit, so a page
+# with nothing excluded on it answers in one request.
+EXCLUDE_SCAN_PAGE = 250
+
+
+async def _excluded_asset_ids(album_ids: List[str]) -> set:
+    """Every asset id in the named albums, or SearchRefused for one that is not there."""
+    for album in album_ids:
+        if not _UUID_RE.match(album):
+            raise SearchRefused(
+                f"{album!r} is not an album id. Album ids come from immich_list_albums."
+            )
+    excluded: set = set()
+    for album in album_ids:
+        try:
+            await _get_json(f"/api/albums/{album}", params={"withoutAssets": "true"})
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (400, 404):
+                raise SearchRefused(
+                    f"Immich has no album with id {album!r}. Album ids come from "
+                    "immich_list_albums."
+                ) from exc
+            raise
+        page: Optional[int] = 1
+        while page:
+            data = await _post_json("/api/search/metadata", {
+                "albumIds": [album], "page": page, "size": IMMICH_SEARCH_PAGE_MAX})
+            result = data.get("assets") or {}
+            excluded.update(a["id"] for a in result.get("items") or [] if a.get("id"))
+            page = page + 1 if result.get("nextPage") else None
+    return excluded
+
+
+async def _search_excluding(path: str, body: Dict[str, Any], excluded: set,
+                            offset: int, limit: int) -> tuple:
+    """Up to `limit` assets from Immich's `offset`-th result on, none of them in
+    `excluded`, reading as many pages as that takes.
+
+    The offset counts Immich's own results, excluded ones included, so the
+    returned next_offset is where the next kept asset is and paging needs no
+    rescan from the start. One kept asset past the limit is looked for, so
+    has_more is true only when there is something more to return.
+    """
+    kept: List[Dict[str, Any]] = []
+    position = offset
+    page, skip = offset // EXCLUDE_SCAN_PAGE + 1, offset % EXCLUDE_SCAN_PAGE
+    while True:
+        data = await _post_json(path, {**body, "page": page, "size": EXCLUDE_SCAN_PAGE})
+        result = data.get("assets") or {}
+        items = result.get("items") or []
+        for asset in items[skip:]:
+            if asset.get("id") not in excluded:
+                if len(kept) == limit:
+                    return kept, position
+                kept.append(asset)
+            position += 1
+        if not result.get("nextPage") or not items:
+            return kept, None
+        page, skip = page + 1, 0
+
+
 @mcp.tool(
     name="immich_search",
     annotations={
@@ -1544,6 +1605,11 @@ async def immich_search(
     type: Annotated[Optional[AssetKind], Field(  # noqa: A002 - the argument the issue names
         description="'image' or 'video'."
     )] = None,
+    exclude_album_ids: Annotated[Optional[List[str]], Field(
+        description="Album ids from immich_list_albums whose assets are left out of the "
+                    "answer - e.g. an album of generated contact sheets that would "
+                    "otherwise come first in a person search."
+    )] = None,
     limit: Annotated[int, Field(description="Max assets to return (1-200).", ge=1, le=200)] = 50,
     offset: Annotated[int, Field(description="Assets to skip, for pagination.", ge=0)] = 0,
 ) -> str:
@@ -1563,6 +1629,11 @@ async def immich_search(
     Each entry's asset_id feeds immich_get_image (photos) or
     immich_get_video_frames (videos).
 
+    exclude_album_ids leaves out every asset in those albums, reading further
+    pages until there are `limit` results or Immich has no more. With it, offset
+    counts Immich's results including the left-out ones: page by passing back
+    next_offset.
+
     Returns:
         str: JSON with schema
         {
@@ -1575,7 +1646,7 @@ async def immich_search(
           ]
         }
         A plain sentence instead when a person name matches no one or several
-        people, or a date is not ISO.
+        people, a date is not ISO, or an excluded album does not exist.
     """
     try:
         body: Dict[str, Any] = {"withExif": True}
@@ -1599,33 +1670,43 @@ async def immich_search(
         if person and person.strip():
             body["personIds"] = [await _person_id(person.strip())]
 
-        # Immich pages by page number. An offset on a page boundary is that page;
-        # any other offset reads from the start and drops what comes before it.
-        if offset % limit == 0:
-            body["page"], body["size"], skip = offset // limit + 1, limit, 0
-        elif offset + limit <= IMMICH_SEARCH_PAGE_MAX:
-            body["page"], body["size"], skip = 1, offset + limit, offset
+        left_out = [a.strip() for a in exclude_album_ids or [] if a and a.strip()]
+        if left_out:
+            excluded = await _excluded_asset_ids(list(dict.fromkeys(left_out)))
+            if not text:
+                body["order"] = "desc"
+            page, next_offset = await _search_excluding(
+                "/api/search/smart" if text else "/api/search/metadata",
+                body, excluded, offset, limit)
         else:
-            raise SearchRefused(
-                f"offset {offset} is not a multiple of limit {limit}, and past "
-                f"{IMMICH_SEARCH_PAGE_MAX} it has to be. Use the next_offset a previous "
-                "answer gave."
-            )
+            # Immich pages by page number. An offset on a page boundary is that page;
+            # any other offset reads from the start and drops what comes before it.
+            if offset % limit == 0:
+                body["page"], body["size"], skip = offset // limit + 1, limit, 0
+            elif offset + limit <= IMMICH_SEARCH_PAGE_MAX:
+                body["page"], body["size"], skip = 1, offset + limit, offset
+            else:
+                raise SearchRefused(
+                    f"offset {offset} is not a multiple of limit {limit}, and past "
+                    f"{IMMICH_SEARCH_PAGE_MAX} it has to be. Use the next_offset a previous "
+                    "answer gave."
+                )
 
-        if text:
-            data = await _post_json("/api/search/smart", body)
-        else:
-            body["order"] = "desc"
-            data = await _post_json("/api/search/metadata", body)
-        result = data.get("assets") or {}
-        page = (result.get("items") or [])[skip:skip + limit]
-        has_more = bool(result.get("nextPage")) and len(page) == limit
+            if text:
+                data = await _post_json("/api/search/smart", body)
+            else:
+                body["order"] = "desc"
+                data = await _post_json("/api/search/metadata", body)
+            result = data.get("assets") or {}
+            page = (result.get("items") or [])[skip:skip + limit]
+            has_more = bool(result.get("nextPage")) and len(page) == limit
+            next_offset = offset + len(page) if has_more else None
         answer: Dict[str, Any] = {
             "ranked_by": "query" if text else "newest",
             "count": len(page),
             "offset": offset,
-            "has_more": has_more,
-            "next_offset": offset + len(page) if has_more else None,
+            "has_more": next_offset is not None,
+            "next_offset": next_offset,
             "assets": [_summarise(a) for a in page],
         }
 
