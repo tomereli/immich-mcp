@@ -13,3 +13,8 @@ venv/
 # OS junk
 .DS_Store
 Thumbs.db
+
+# What ops/autodeploy.py writes on the PC: its record, its lock, old checks
+ops/deployed.json
+ops/deploy.lock
+.rollback-checks/

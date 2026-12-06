@@ -1,0 +1,282 @@
+# -*- coding: utf-8 -*-
+"""ops/autodeploy.py against a pretend docker, git and GitHub.
+
+Nothing here runs docker. `_run` is replaced by a machine that remembers
+which image is tagged what and which one the container runs, so a test can
+ask the only questions that matter: what was built, what was recreated,
+in what order, and what is running at the end.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import autodeploy  # noqa: E402
+import github_checks  # noqa: E402
+
+OLD = "a" * 40
+NEW = "b" * 40
+IMAGE = "immich-mcp-live-immich-mcp-live"
+
+
+def _inspect(labels=True, port="3002"):
+    lab = {"com.docker.compose.project": "immich-mcp-live",
+           "com.docker.compose.service": "immich-mcp-live",
+           "com.docker.compose.project.config_files": r"C:\live\docker-compose.yml",
+           "com.docker.compose.project.working_dir": r"C:\live"} if labels else {}
+    return [{"Image": "sha256:running", "Config": {"Image": IMAGE, "Labels": lab},
+             "HostConfig": {"PortBindings": {"3002/tcp": [{"HostIp": "127.0.0.1",
+                                                            "HostPort": port}]}}}]
+
+
+class Machine:
+    def __init__(self, verify_codes=(0,), dirty="", build_ok=True, up_answers=True):
+        self.images = {IMAGE + ":latest": OLD, "sha256:running": OLD}
+        self.running = OLD
+        self.calls: list[list[str]] = []
+        self.verify_codes = list(verify_codes)
+        self.dirty = dirty
+        self.build_ok = build_ok
+        self.up_answers = up_answers
+        self.inspect = _inspect()
+
+    def done(self, args, code=0, out="", err=""):
+        return subprocess.CompletedProcess(args, code, out, err)
+
+    def run(self, args, cwd=None, timeout=None, env=None):
+        args = [str(a) for a in args]
+        self.calls.append(args)
+        if args[0] == "git":
+            what = args[3:]
+            if what[:1] == ["status"]:
+                return self.done(args, out=self.dirty)
+            if what[:1] == ["rev-parse"]:
+                return self.done(args, out=NEW + "\n")
+            if what[:1] == ["tag"]:
+                return self.done(args, out="v0.1.0\n" if "-l" in what else "")
+            if what[:1] == ["diff"]:
+                return self.done(args, out=" 3 files changed, 10 insertions(+)\n")
+            if what[:1] == ["archive"]:
+                return self.done(args, code=1, err="no such path")
+            return self.done(args)
+        if args[:2] == ["docker", "inspect"]:
+            return self.done(args, out=json.dumps(self.inspect))
+        if args[:2] == ["docker", "tag"]:
+            self.images[args[3]] = self.images.get(args[2], "?")
+            return self.done(args)
+        if args[:2] == ["docker", "build"]:
+            if not self.build_ok:
+                return self.done(args, code=1, err="pip failed")
+            sha = next(a.split("=", 1)[1] for a in args if a.startswith("BUILD_SHA="))
+            self.images[args[args.index("-t") + 1]] = sha
+            return self.done(args)
+        if args[:2] == ["docker", "compose"]:
+            self.running = self.images[IMAGE + ":latest"] if self.up_answers or \
+                self.images[IMAGE + ":latest"] == OLD else "never"
+            return self.done(args)
+        if args[1].endswith("verify.py"):
+            code = self.verify_codes.pop(0) if self.verify_codes else 0
+            out = {0: "ok   healthz\nok   build\n", 1: "ok   healthz\nFAIL build: running x\n",
+                   3: "did not run: no bearer token\n"}[code]
+            return self.done(args, code=code, out=out)
+        raise AssertionError("unexpected command %s" % args)
+
+
+@pytest.fixture
+def machine(monkeypatch, tmp_path):
+    m = Machine()
+    monkeypatch.setattr(autodeploy, "_run", m.run)
+    monkeypatch.setattr(autodeploy, "DEPLOY_LOCK", tmp_path / "deploy.lock")
+    monkeypatch.setattr(autodeploy, "live_build",
+                        lambda svc: {} if m.running == "never" else {"sha": m.running})
+    monkeypatch.setattr(autodeploy.time, "sleep", lambda s: None)
+    monkeypatch.setattr(autodeploy, "READY_TIMEOUT", 0.05)
+    monkeypatch.setattr(github_checks, "for_commit",
+                        lambda sha: (github_checks.GREEN, "suite green on GitHub: run/1"))
+    return m
+
+
+def _deploy(tmp_path):
+    (tmp_path / "ops").mkdir(exist_ok=True)
+    return autodeploy.deploy(tmp_path, "test", log=lambda s: None)
+
+
+def _index(calls, test):
+    return next(i for i, c in enumerate(calls) if test(c))
+
+
+def test_a_green_deploy_goes_in_order_and_touches_one_service(machine, tmp_path):
+    code, out = _deploy(tmp_path)
+
+    assert code == 0, out
+    assert out["shipped"] and out["verified"] and out["live"] == NEW and out["gate"] == "green"
+    assert machine.running == NEW
+    calls = machine.calls
+    tag = _index(calls, lambda c: c[:2] == ["docker", "tag"])
+    build = _index(calls, lambda c: c[:2] == ["docker", "build"])
+    up = _index(calls, lambda c: c[:2] == ["docker", "compose"])
+    check = _index(calls, lambda c: c[1].endswith("verify.py"))
+    assert tag < build < up < check
+    assert calls[tag][2:] == ["sha256:running", IMAGE + ":previous"]
+    assert "BUILD_SHA=" + NEW in calls[build] and IMAGE + ":latest" in calls[build]
+    compose = calls[up]
+    assert compose[-1] == "immich-mcp-live"
+    assert {"up", "-d", "--no-deps", "--no-build"} <= set(compose)
+    assert compose[compose.index("-p") + 1] == "immich-mcp-live"
+    assert calls[check][-2:] == ["--expect-sha", NEW]
+    everything = " ".join(" ".join(c) for c in calls)
+    for never in ("immich-server", "immich_server", "postgres", " down", " rm "):
+        assert never not in everything
+    assert out["version"] == "v0.1.1"
+    assert out["previous"]["sha"] == OLD
+    assert "no phone" in out["opened"]
+
+
+def test_the_suite_is_read_before_anything_is_built(machine, tmp_path, monkeypatch):
+    asked = []
+
+    def checks(sha):
+        asked.append((sha, len(machine.calls)))
+        return github_checks.RED, "suite failure https://github.com/x/runs/9"
+
+    monkeypatch.setattr(github_checks, "for_commit", checks)
+    code, out = _deploy(tmp_path)
+
+    assert code == 1 and not out["shipped"]
+    assert asked and asked[0][0] == NEW
+    assert not [c for c in machine.calls if c[:2] in (["docker", "build"], ["docker", "compose"])]
+    assert "red" in out["summary"]
+
+
+def test_a_suite_still_running_is_tried_again(machine, tmp_path, monkeypatch):
+    monkeypatch.setattr(github_checks, "for_commit",
+                        lambda sha: (github_checks.WAITING, "suite is in_progress"))
+    code, out = _deploy(tmp_path)
+
+    assert code == autodeploy.BUSY
+    assert not [c for c in machine.calls if c[:2] == ["docker", "build"]]
+
+
+def test_a_red_verify_rolls_back_to_previous(machine, tmp_path):
+    machine.verify_codes = [1]
+    code, out = _deploy(tmp_path)
+
+    assert code == 1 and not out.get("shipped")
+    assert out["summary"] == "verify failed" and out["failed"] == ["build: running x"]
+    assert machine.running == OLD and out["live"] == OLD
+    assert out["rolled_back_to"]["sha"] == OLD and out["rolled_back_to"]["ok"]
+    back = [c for c in machine.calls if c[:2] == ["docker", "tag"]][-1]
+    assert back[2:] == [IMAGE + ":previous", IMAGE + ":latest"]
+    assert len([c for c in machine.calls if c[:2] == ["docker", "compose"]]) == 2
+
+
+def test_a_build_that_never_answers_as_itself_rolls_back(machine, tmp_path):
+    machine.up_answers = False
+    code, out = _deploy(tmp_path)
+
+    assert code == 1
+    assert "never answered" in out["summary"]
+    assert machine.running == OLD and out["rolled_back_to"]["ok"]
+
+
+def test_a_build_that_fails_puts_the_old_name_back_and_recreates_nothing(machine, tmp_path):
+    machine.build_ok = False
+    code, out = _deploy(tmp_path)
+
+    assert code == 1 and out["summary"] == "the image did not build"
+    assert machine.images[IMAGE + ":latest"] == OLD
+    assert not [c for c in machine.calls if c[:2] == ["docker", "compose"]]
+
+
+def test_a_gate_that_could_not_run_leaves_it_live_and_unverified(machine, tmp_path):
+    machine.verify_codes = [3]
+    code, out = _deploy(tmp_path)
+
+    assert code == autodeploy.BUSY
+    assert out["shipped"] and out["live"] == NEW and out["verified"] is False
+    assert out["gate"] == "busy" and "rolled_back_to" not in out
+    assert machine.running == NEW
+    # The next cycle finds it live and unverified, and verifies it then.
+    machine.verify_codes = [0]
+    code, out = _deploy(tmp_path)
+    assert code == 0 and out["verified"] and out["summary"] == "live and verified"
+    assert not [c for c in machine.calls[-10:] if c[:2] == ["docker", "build"]]
+
+
+def test_already_live_and_verified_builds_nothing(machine, tmp_path):
+    machine.running = NEW
+    code, out = _deploy(tmp_path)
+
+    assert code == 0 and out["summary"] == "already live"
+    assert not [c for c in machine.calls if c[0] == "docker" and c[1] != "inspect"]
+
+
+def test_a_held_deploy_lock_is_tried_again(machine, tmp_path):
+    token = autodeploy.deploy_lock.try_take(autodeploy.DEPLOY_LOCK, "another deploy")
+    assert token
+    try:
+        code, out = _deploy(tmp_path)
+    finally:
+        autodeploy.deploy_lock.release(autodeploy.DEPLOY_LOCK, token)
+
+    assert code == autodeploy.BUSY and out["summary"] == "the deploy lock is held"
+    assert machine.calls == []
+
+
+def test_a_dirty_checkout_ships_nothing(machine, tmp_path):
+    machine.dirty = " M server/immich_mcp.py\n"
+    code, out = _deploy(tmp_path)
+
+    assert code == 1 and "uncommitted" in out["summary"]
+    assert not [c for c in machine.calls if c[0] == "docker"]
+
+
+def test_a_container_compose_did_not_start_is_not_replaced(machine, tmp_path):
+    machine.inspect = _inspect(labels=False)
+    code, out = _deploy(tmp_path)
+
+    assert code == 1 and "not started by docker compose" in out["summary"]
+    assert not [c for c in machine.calls if c[:2] in (["docker", "build"], ["docker", "tag"])]
+
+
+def test_the_service_is_read_off_the_container(machine):
+    svc = autodeploy.service_of("immich_mcp_live")
+    assert svc == {"container": "immich_mcp_live", "project": "immich-mcp-live",
+                   "service": "immich-mcp-live", "files": [r"C:\live\docker-compose.yml"],
+                   "workdir": r"C:\live", "image": IMAGE, "image_id": "sha256:running",
+                   "url": "http://127.0.0.1:3002"}
+
+
+def test_the_last_line_is_one_json_object(machine, tmp_path, capsys, monkeypatch):
+    (tmp_path / "ops").mkdir(exist_ok=True)
+    code = autodeploy.main(["--repo", str(tmp_path), "--who", "sdlcd", "--skip-suite"])
+    last = capsys.readouterr().out.strip().splitlines()[-1]
+    said = json.loads(last)
+    assert code == 0 and said["live"] == NEW and said["verify"] == "2/2"
+    assert json.loads((tmp_path / "ops" / "deployed.json").read_text(encoding="utf-8"))["deploy"]["live"] == NEW
+
+
+def test_a_dead_holders_lock_is_taken_over(tmp_path):
+    lock = tmp_path / "deploy.lock"
+    lock.write_text(json.dumps({"who": "gone", "pid": 2 ** 22 + 7, "since": 0, "token": "t"}),
+                    encoding="utf-8")
+    token = autodeploy.deploy_lock.try_take(lock, "me")
+    assert token and autodeploy.deploy_lock.holder(lock)["who"] == "me"
+    autodeploy.deploy_lock.release(lock, "not mine")
+    assert lock.exists()
+    autodeploy.deploy_lock.release(lock, token)
+    assert not lock.exists()
+
+
+def test_no_aisdlc_code_is_vendored_here():
+    """This repository is public; aisdlc is not."""
+    ops = Path(__file__).resolve().parent
+    assert not list(ops.glob("aisdlc_*.py"))
+    for f in ops.glob("*.py"):
+        if f.name != Path(__file__).name:
+            assert "AISDLC_SUITE_LOCK" not in f.read_text(encoding="utf-8"), f.name

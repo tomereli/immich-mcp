@@ -1,0 +1,31 @@
+# Enrolment in aisdlc's sdlcd (tomereli/aisdlc#259).
+#
+# An `sdlc:ready` issue starts one developer; a green pull request is reviewed
+# and merged by the architect; main moving is deployed by the script below,
+# with no model. Only the owner's account starts anything: a pull request from
+# a fork or from anyone else, and a comment by anyone else, starts no run.
+
+repo: immich-mcp
+criticality: normal
+
+# The suite runs on GitHub's hosted runner (.github/workflows/tests.yml).
+test_command: "python -m pytest -q ops server/tests"
+lint_command: ""
+
+services:
+  - immich-mcp-live
+healthcheck_url: "http://127.0.0.1:3002/healthz"
+
+# No data of its own: the library is Immich's, his photographs. The deploy
+# recreates only the immich-mcp container, and verify only reads.
+
+version_surface:
+  # {"ok": true, "build": "<sha>", "mode": "read|full"}
+  http_endpoint: "GET /healthz"
+  mcp_tool: null
+
+deploy_on_merge: true
+deploy_command: "C:/Python314/python.exe ops/autodeploy.py --who sdlcd"
+verify_command: "C:/Python314/python.exe ops/verify.py --expect-sha"
+deploy_timeout_seconds: 2700
+plan_issue: 5

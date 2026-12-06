@@ -55,6 +55,12 @@ MCP_MODE = os.environ.get("MCP_MODE", "read").strip().lower()
 if MCP_MODE not in ("read", "full"):
     raise SystemExit(f"MCP_MODE must be 'read' or 'full', got {MCP_MODE!r}")
 
+# The commit this image was built from, passed by ops/autodeploy.py as the
+# BUILD_SHA build argument. healthz reports it, and ops/verify.py refuses a
+# deploy whose running server does not name the commit it was given. An image
+# built by hand says "dev", which is no commit at all.
+BUILD_SHA = os.environ.get("IMMICH_MCP_BUILD_SHA", "").strip() or "dev"
+
 # Names the host in the "Immich is unreachable" message. A self-hosted library is
 # usually down because the machine under it is off, and an agent that can name that
 # machine gives its user something to act on instead of a stack trace.
@@ -1785,7 +1791,8 @@ class BearerAuth(BaseHTTPMiddleware):
 
 
 async def _healthz(_request):
-    return JSONResponse({"ok": True, "immich_url": IMMICH_URL})
+    return JSONResponse({"ok": True, "immich_url": IMMICH_URL,
+                         "build": BUILD_SHA, "mode": MCP_MODE})
 
 
 app = mcp.streamable_http_app()

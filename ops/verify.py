@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+"""Ask the RUNNING immich-mcp whether it is the build it was meant to be.
+
+    python ops/verify.py --expect-sha <sha>
+
+ops/autodeploy.py runs this after every deploy and rolls back on red. A
+person can run it the same way, on the PC.
+
+Every check prints one line, `ok   <name>` or `FAIL <name>: <why>`:
+
+  healthz         the server answers
+  build           it reports the commit it was expected to be built from
+  tools/list      with its bearer token, it lists every tool the tree
+                  registers in the mode it reports (ops/tree_tools.py)
+  read            one read call - immich_list_albums - answers from the real
+                  library: no error, JSON with a list of albums
+  wrong token     cross-fire: a wrong token, and no token, are refused (401)
+
+It only reads. Nothing here uploads, edits or removes anything in the
+library, and the token is never printed.
+
+Where it asks: IMMICH_MCP_URL (e.g. http://127.0.0.1:3002), else the host
+port of the container IMMICH_MCP_CONTAINER (immich_mcp_live) publishes. The
+token: IMMICH_MCP_BEARER_TOKEN, else that container's own MCP_BEARER_TOKEN.
+
+Exit codes: 0 every check green; 1 a check is red; 3 the checks could not
+run (no token to ask with, docker cannot say where the server is) - which is
+not a red, because nothing was asked.
+
+Stdlib only: this runs outside the server's virtualenv.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tree_tools  # noqa: E402
+
+CONTAINER = os.environ.get("IMMICH_MCP_CONTAINER", "immich_mcp_live")
+TIMEOUT = 60.0
+# The library call goes to Immich and back; a cold Immich is slow.
+READ_TIMEOUT = 120.0
+BUSY = 3
+PROTOCOL = "2025-06-18"
+WRONG_TOKEN = "verify-wrong-token-0000"
+
+
+class CannotRun(Exception):
+    """Nothing to ask with, or nowhere to ask: the gate did not run."""
+
+
+def _docker_inspect(container: str) -> dict:
+    try:
+        out = subprocess.run(["docker", "inspect", container], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CannotRun("docker could not be asked about %s: %s" % (container, exc))
+    if out.returncode != 0:
+        raise CannotRun("docker does not know a container called %s" % container)
+    try:
+        return json.loads(out.stdout)[0]
+    except (ValueError, IndexError) as exc:
+        raise CannotRun("docker's answer about %s did not parse: %s" % (container, exc))
+
+
+def container_env(info: dict) -> dict:
+    env = {}
+    for item in (info.get("Config") or {}).get("Env") or []:
+        key, _, value = item.partition("=")
+        env[key] = value
+    return env
+
+
+def container_url(info: dict) -> str:
+    """The first host port the container publishes, on loopback."""
+    for bindings in ((info.get("HostConfig") or {}).get("PortBindings") or {}).values():
+        for binding in bindings or []:
+            port = binding.get("HostPort")
+            if port:
+                return "http://127.0.0.1:%s" % port
+    raise CannotRun("the container publishes no port to ask")
+
+
+def where_and_how(environ=None, inspect=None) -> tuple[str, str]:
+    """(base url, bearer token)."""
+    environ = os.environ if environ is None else environ
+    inspect = inspect or _docker_inspect
+    url = (environ.get("IMMICH_MCP_URL") or "").rstrip("/")
+    token = environ.get("IMMICH_MCP_BEARER_TOKEN") or ""
+    if url and token:
+        return url, token
+    info = inspect(CONTAINER)
+    url = url or container_url(info)
+    token = token or container_env(info).get("MCP_BEARER_TOKEN", "")
+    if not token:
+        raise CannotRun("no bearer token: neither IMMICH_MCP_BEARER_TOKEN nor the container's own")
+    return url, token
+
+
+# ------------------------------------------------------------------ asking
+
+def _http(method: str, url: str, body: bytes | None = None, headers: dict | None = None,
+          timeout: float = TIMEOUT) -> tuple[int, bytes, str]:
+    request = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read(), response.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read() or b"", exc.headers.get("Content-Type", "") if exc.headers else ""
+
+
+def _rpc_body(raw: bytes, kind: str) -> dict:
+    """A JSON-RPC answer, whether it came as JSON or as one SSE event."""
+    text = raw.decode("utf-8", "replace")
+    if "text/event-stream" in kind:
+        data = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
+        text = data[-1] if data else "{}"
+    return json.loads(text or "{}")
+
+
+class Server:
+    def __init__(self, base: str, token: str, http=_http):
+        self.base = base.rstrip("/")
+        self.token = token
+        self.http = http
+        self._id = 0
+
+    def healthz(self) -> dict:
+        code, raw, _ = self.http("GET", self.base + "/healthz")
+        if code != 200:
+            raise RuntimeError("healthz answered HTTP %d" % code)
+        return json.loads(raw or b"{}")
+
+    def post(self, message: dict, token: str | None = None, timeout: float = TIMEOUT):
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream",
+                   "MCP-Protocol-Version": PROTOCOL}
+        if token is not None:
+            headers["Authorization"] = "Bearer " + token
+        return self.http("POST", self.base + "/mcp", json.dumps(message).encode("utf-8"),
+                         headers, timeout)
+
+    def rpc(self, method: str, params: dict | None = None, timeout: float = TIMEOUT) -> dict:
+        self._id += 1
+        code, raw, kind = self.post({"jsonrpc": "2.0", "id": self._id, "method": method,
+                                     "params": params or {}}, self.token, timeout)
+        if code != 200:
+            raise RuntimeError("%s answered HTTP %d" % (method, code))
+        said = _rpc_body(raw, kind)
+        if "error" in said:
+            raise RuntimeError("%s: %s" % (method, said["error"].get("message") or said["error"]))
+        return said.get("result") or {}
+
+    def initialize(self) -> dict:
+        return self.rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                       "clientInfo": {"name": "immich-mcp-verify",
+                                                      "version": "1"}})
+
+
+# ------------------------------------------------------------------ checks
+
+def check_build(health: dict, sha: str) -> str:
+    """"" when the server is the expected build, else why not."""
+    build = str(health.get("build") or "")
+    if not build:
+        return "healthz names no build"
+    if build != sha:
+        return "running %s, expected %s" % (build[:12], sha[:12])
+    return ""
+
+
+def check_tools(listed: set[str], mode: str, source: str | None = None) -> str:
+    if mode not in tree_tools.MODES:
+        return "healthz reports mode %r" % mode
+    missing = sorted(tree_tools.expected(mode, source) - listed)
+    if missing:
+        return "missing from tools/list in %s mode: %s" % (mode, ", ".join(missing))
+    return ""
+
+
+def check_read(result: dict) -> str:
+    if result.get("isError"):
+        return "the call came back as an error: %s" % _first_text(result)[:200]
+    text = _first_text(result)
+    try:
+        albums = json.loads(text)
+    except ValueError:
+        return "the answer is not JSON: %s" % text[:200]
+    if not (isinstance(albums, dict) and isinstance(albums.get("albums"), list)):
+        return "the answer has no list of albums: %s" % text[:200]
+    return ""
+
+
+def _first_text(result: dict) -> str:
+    for block in result.get("content") or []:
+        if block.get("type") == "text":
+            return block.get("text") or ""
+    return ""
+
+
+def run(server: Server, sha: str, say=print) -> int:
+    failed = 0
+
+    def report(name: str, why: str) -> None:
+        nonlocal failed
+        if why:
+            failed += 1
+            say("FAIL %s: %s" % (name, why))
+        else:
+            say("ok   %s" % name)
+
+    try:
+        health = server.healthz()
+        report("healthz", "" if health.get("ok") else "healthz did not say ok")
+    except (OSError, ValueError, RuntimeError) as exc:
+        report("healthz", "the server did not answer: %s" % exc)
+        return 1
+    report("build", check_build(health, sha))
+    mode = str(health.get("mode") or "")
+
+    try:
+        server.initialize()
+        listed = {t.get("name") for t in server.rpc("tools/list").get("tools") or []}
+        report("tools/list", check_tools(listed, mode))
+    except (OSError, ValueError, RuntimeError) as exc:
+        report("tools/list", str(exc)[:300])
+
+    try:
+        result = server.rpc("tools/call", {"name": "immich_list_albums", "arguments": {}},
+                            timeout=READ_TIMEOUT)
+        report("read", check_read(result))
+    except (OSError, ValueError, RuntimeError) as exc:
+        report("read", str(exc)[:300])
+
+    refused = []
+    for label, token in (("a wrong token", WRONG_TOKEN), ("no token", None)):
+        try:
+            code, _, _ = server.post({"jsonrpc": "2.0", "id": 0, "method": "tools/list",
+                                      "params": {}}, token)
+        except OSError as exc:
+            refused.append("%s was not answered: %s" % (label, exc))
+            continue
+        if code != 401:
+            refused.append("%s got HTTP %d, not 401" % (label, code))
+    report("wrong token", "; ".join(refused))
+
+    say("%s: %d check(s) failed" % ("red" if failed else "green", failed) if failed
+        else "green: the running server is %s" % sha[:12])
+    return 1 if failed else 0
+
+
+def main(argv=None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--expect-sha", required=True, help="the commit the server must report")
+    args = parser.parse_args(argv)
+    try:
+        base, token = where_and_how()
+    except CannotRun as exc:
+        print("did not run: %s" % exc)
+        return BUSY
+    return run(Server(base, token), args.expect_sha)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
