@@ -290,6 +290,275 @@ def test_nothing_is_written_under_the_root(music, library):
     assert _snapshot(library) == before
 
 
+# --------------------------------------------------------------------------- trailer
+# A second library of tones whose loudness is known: a mono sine of amplitude A
+# reads 20*log10(A/sqrt(2)) LUFS, so 0.1414 is -20 LUFS and 0.4472 is -10 LUFS.
+
+QUIET, LOUD = "0.1414", "0.4472"
+
+
+def _sine(amplitude: str, seconds: float) -> list[str]:
+    return ["-f", "lavfi", "-i",
+            f"aevalsrc={amplitude}*sin(2*PI*1000*t):s=44100:d={seconds}"]
+
+
+def _shaped(path: Path, tags: dict, parts: list) -> None:
+    """parts: [(amplitude or None for silence, seconds)], joined in order."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    inputs: list[str] = []
+    for amplitude, seconds in parts:
+        inputs += (_sine(amplitude, seconds) if amplitude else
+                   ["-f", "lavfi", "-i", f"anullsrc=r=44100:cl=mono:d={seconds}"])
+    joined = "".join(f"[{i}]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=0:a=1"
+    meta: list[str] = []
+    for key, value in tags.items():
+        meta += ["-metadata", f"{key}={value}"]
+    made = _ffmpeg(*inputs, "-filter_complex", joined, "-c:a", "libmp3lame", "-b:a", "192k",
+                   "-id3v2_version", "3", *meta, str(path))
+    assert made.returncode == 0, made.stderr
+
+
+@pytest.fixture(scope="module")
+def trailer_library(tmp_path_factory) -> Path:
+    assert shutil.which("ffmpeg") and shutil.which("ffprobe")
+    root = tmp_path_factory.mktemp("trailer") / "Music"
+    _shaped(root / "Tones/Shape/01 - Shape.mp3", {"title": "Shape", "artist": "Tones"},
+            [(QUIET, 10), (None, 3), (LOUD, 10)])
+    _shaped(root / "Tones/Long/01 - Sixty.mp3", {"title": "Sixty", "artist": "Tones"},
+            [(QUIET, 60)])
+    return root
+
+
+@pytest.fixture
+def trailer(load_server, monkeypatch, trailer_library):
+    monkeypatch.setenv("MUSIC_DIR", str(trailer_library))
+    return load_server("read")
+
+
+def _integrated(path: Path) -> float:
+    out = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-i", str(path),
+                          "-af", "ebur128", "-f", "null", "-"],
+                         capture_output=True, text=True, timeout=60)
+    found = re.findall(r"I:\s*(-?[0-9.]+) LUFS", out.stderr)
+    assert found, out.stderr[-500:]
+    return float(found[-1])
+
+
+def _audio(said, tmp_path: Path, name: str = "out.mp3") -> Path:
+    assert len(said) == 2, said[0].text
+    out = tmp_path / name
+    out.write_bytes(base64.b64decode(said[1].resource.blob))
+    return out
+
+
+def _duration(path: Path) -> float:
+    return float(_probe(path)["format"]["duration"])
+
+
+def _analyze(module, track_id: str) -> dict:
+    said = _call(module, "music_analyze", {"track_id": track_id})
+    assert len(said) == 1
+    return json.loads(said[0].text)
+
+
+def test_analyze_finds_the_silence_a_quiet_point_in_it_and_a_peak_after(trailer):
+    shape = _analyze(trailer, _one(trailer, "shape")["track_id"])
+    assert 22.7 <= shape["duration_seconds"] <= 23.3
+    assert -14.5 <= shape["integrated_lufs"] <= -11.5
+    assert -9 <= shape["true_peak_db"] <= -5
+    assert 22 <= len(shape["loudness"]) <= 24
+    assert all(isinstance(v, (int, float)) for v in shape["loudness"])
+    # the first seconds are the steady -20 tone, not ebur128's empty first window
+    assert all(-21 <= v <= -19 for v in shape["loudness"][:8]), shape["loudness"]
+    assert all(q["at_seconds"] >= 9 for q in shape["quiet_points"]), shape["quiet_points"]
+    assert len(shape["silences"]) == 1
+    silence = shape["silences"][0]
+    assert 9.8 <= silence["start"] and silence["end"] <= 13.3, silence
+    assert any(10 <= q["at_seconds"] <= 13 for q in shape["quiet_points"]), shape["quiet_points"]
+    assert any(q["at_seconds"] >= 13 for q in shape["peaks"]), shape["peaks"]
+    loudest = max(shape["peaks"], key=lambda p: p["lufs"])
+    assert loudest["at_seconds"] >= 13 and -11.5 <= loudest["lufs"] <= -9
+    assert len(shape["quiet_points"]) <= 12 and len(shape["peaks"]) <= 8
+    for points in (shape["quiet_points"], shape["peaks"]):
+        times = [p["at_seconds"] for p in points]
+        assert all(b - a >= 5 for a, b in zip(times, times[1:])), times
+
+
+def test_analyze_takes_no_path(trailer, trailer_library):
+    said = _call(trailer, "music_analyze",
+                 {"track_id": str(trailer_library / "Tones/Shape/01 - Shape.mp3")})
+    assert len(said) == 1 and "track_id" in said[0].text
+
+
+def test_fit_seconds_is_exact_and_fades_at_the_end(trailer, tmp_path):
+    track = _one(trailer, "sixty")
+    said = _call(trailer, "music_get_track", {"track_id": track["track_id"], "fit_seconds": 30})
+    cut = _audio(said, tmp_path)
+    assert abs(_duration(cut) - 30.0) <= 0.1
+    assert _mean_volume(cut, 29.0, 1.0) < _mean_volume(cut, 28.0, 1.0)
+    assert "\n" not in said[0].text and "30" in said[0].text
+
+
+def test_fit_seconds_ends_at_the_quiet_point_before_the_target(trailer, tmp_path):
+    track = _one(trailer, "shape")
+    said = _call(trailer, "music_get_track", {"track_id": track["track_id"],
+                                              "start_seconds": 0, "fit_seconds": 15,
+                                              "format": "wav"})
+    cut = _audio(said, tmp_path, "fit.wav")
+    assert abs(_duration(cut) - 15.0) <= 0.1
+    # the target end, 15 s, is in the loud half; the quiet point is in the silence
+    assert re.search(r"quiet point at 0:1[0-2]\.", said[0].text), said[0].text
+    assert _mean_volume(cut, 14.0, 1.0) < -20  # unfaded, the loud half is at -10
+
+
+def test_fit_seconds_starts_at_start_seconds(trailer, tmp_path):
+    track = _one(trailer, "shape")
+    said = _call(trailer, "music_get_track", {"track_id": track["track_id"],
+                                              "start_seconds": 13, "fit_seconds": 5})
+    cut = _audio(said, tmp_path)
+    assert abs(_duration(cut) - 5.0) <= 0.1
+    assert _mean_volume(cut, 1.0, 1.0) > -16  # the loud half, not the quiet one
+
+
+def test_fit_seconds_longer_than_the_track_is_padded_to_the_exact_length(trailer, tmp_path):
+    track = _one(trailer, "shape")
+    said = _call(trailer, "music_get_track", {"track_id": track["track_id"],
+                                              "start_seconds": 15, "fit_seconds": 12})
+    cut = _audio(said, tmp_path)
+    assert abs(_duration(cut) - 12.0) <= 0.1
+
+
+def test_normalize_lufs_reaches_the_target(trailer, tmp_path):
+    track = _one(trailer, "sixty")
+    said = _call(trailer, "music_get_track", {"track_id": track["track_id"], "start_seconds": 0,
+                                              "end_seconds": 20, "normalize_lufs": -14})
+    cut = _audio(said, tmp_path)
+    assert abs(_integrated(cut) - (-14)) <= 1.0
+    assert abs(_duration(cut) - 20.0) <= 0.2
+    assert "-14" in said[0].text
+
+
+def test_gain_db_raises_the_level(trailer, tmp_path):
+    track = _one(trailer, "sixty")
+    plain = _audio(_call(trailer, "music_get_track", {
+        "track_id": track["track_id"], "start_seconds": 0, "end_seconds": 5}), tmp_path, "a.mp3")
+    louder = _audio(_call(trailer, "music_get_track", {
+        "track_id": track["track_id"], "start_seconds": 0, "end_seconds": 5, "gain_db": 6}),
+        tmp_path, "b.mp3")
+    assert abs((_mean_volume(louder, 1, 3) - _mean_volume(plain, 1, 3)) - 6) <= 0.5
+
+
+def test_tempo_shortens_the_window(trailer, tmp_path):
+    track = _one(trailer, "sixty")
+    said = _call(trailer, "music_get_track", {"track_id": track["track_id"], "start_seconds": 10,
+                                              "end_seconds": 30, "tempo": 1.25})
+    cut = _audio(said, tmp_path)
+    assert abs(_duration(cut) - 16.0) <= 0.2
+    assert "1.25" in said[0].text
+
+
+@pytest.mark.parametrize("args,named", [
+    ({"gain_db": 3, "normalize_lufs": -14}, "gain_db"),
+    ({"gain_db": 3, "normalize_lufs": -14}, "normalize_lufs"),
+    ({"gain_db": 11}, "gain_db"),
+    ({"gain_db": -21}, "gain_db"),
+    ({"tempo": 0.4}, "tempo"),
+    ({"tempo": 2.5}, "tempo"),
+    ({"normalize_lufs": -80}, "normalize_lufs"),
+    ({"normalize_lufs": 0}, "normalize_lufs"),
+    ({"fit_seconds": 0}, "fit_seconds"),
+    ({"fit_seconds": 10, "end_seconds": 20}, "fit_seconds"),
+])
+def test_a_wrong_option_is_refused_by_name(trailer, args, named):
+    track = _one(trailer, "sixty")
+    said = _call(trailer, "music_get_track", {"track_id": track["track_id"], **args})
+    assert len(said) == 1
+    assert named in said[0].text, said[0].text
+
+
+def _segments(module) -> list:
+    sixty = _one(module, "sixty")["track_id"]
+    shape = _one(module, "shape")["track_id"]
+    return [{"track_id": sixty, "start_seconds": 0, "end_seconds": 10},
+            {"track_id": shape, "start_seconds": 13, "end_seconds": 23, "gain_db": -3},
+            {"track_id": sixty, "start_seconds": 30, "end_seconds": 40}]
+
+
+def test_compose_joins_three_cuts_with_crossfades(trailer, tmp_path):
+    said = _call(trailer, "music_compose", {"segments": _segments(trailer),
+                                            "crossfade_seconds": 2})
+    out = _audio(said, tmp_path)
+    assert said[1].resource.mimeType == "audio/mpeg"
+    assert abs(_duration(out) - 26.0) <= 0.2
+    text = said[0].text
+    assert "\n" not in text
+    assert "0:00.00" in text and "0:08.00" in text and "0:16.00" in text, text
+    assert "Sixty" in text and "Shape" in text and "26" in text
+    # the middle cut is the loud half of Shape, 3 dB down
+    assert _mean_volume(out, 11, 3) > _mean_volume(out, 3, 3) + 3
+
+
+def test_compose_fades_out_at_the_end_and_can_be_wav(trailer, tmp_path):
+    said = _call(trailer, "music_compose", {"segments": _segments(trailer)[:1],
+                                            "fade_out_seconds": 3, "format": "wav"})
+    out = _audio(said, tmp_path, "one.wav")
+    assert said[1].resource.mimeType == "audio/wav"
+    assert abs(_duration(out) - 10.0) <= 0.2
+    assert _mean_volume(out, 9.5, 0.5) < _mean_volume(out, 5, 1) - 6
+
+
+def test_compose_normalizes(trailer, tmp_path):
+    said = _call(trailer, "music_compose", {"segments": _segments(trailer),
+                                            "normalize_lufs": -14, "fade_out_seconds": 0})
+    out = _audio(said, tmp_path)
+    assert abs(_integrated(out) - (-14)) <= 1.0
+
+
+@pytest.mark.parametrize("change,named", [
+    (lambda s: {"segments": []}, "segments"),
+    (lambda s: {"segments": s * 5}, "segments"),
+    (lambda s: {"segments": s, "crossfade_seconds": 6}, "crossfade_seconds"),
+    (lambda s: {"segments": s, "crossfade_seconds": -1}, "crossfade_seconds"),
+    (lambda s: {"segments": [{**s[0], "gain_db": 20}]}, "gain_db"),
+    (lambda s: {"segments": [{**s[0], "end_seconds": 0}]}, "end_seconds"),
+    (lambda s: {"segments": [{**s[0], "start_seconds": 99}]}, "start_seconds"),
+    (lambda s: {"segments": s, "normalize_lufs": 3}, "normalize_lufs"),
+    (lambda s: {"segments": s, "format": "flac"}, "format"),
+    (lambda s: {"segments": s[:1], "fade_in_seconds": 6, "fade_out_seconds": 6}, "fade"),
+])
+def test_compose_refuses_a_wrong_input_by_name(trailer, change, named):
+    said = _call(trailer, "music_compose", change(_segments(trailer)))
+    assert len(said) == 1
+    assert named in said[0].text, said[0].text
+
+
+@pytest.mark.parametrize("track_id", ["../../../etc/passwd", "Tones/Long/01 - Sixty.mp3", ""])
+def test_compose_takes_no_path(trailer, track_id):
+    said = _call(trailer, "music_compose", {"segments": [
+        {"track_id": track_id, "start_seconds": 0, "end_seconds": 5}]})
+    assert len(said) == 1 and "track_id" in said[0].text
+
+
+def test_compose_over_the_cap_is_refused_with_its_size(load_server, monkeypatch, trailer_library):
+    monkeypatch.setenv("MUSIC_DIR", str(trailer_library))
+    monkeypatch.setenv("MCP_VIDEO_CLIP_MAX_MB", "0.05")
+    module = load_server("read")
+    said = _call(module, "music_compose", {"segments": _segments(module)})
+    assert len(said) == 1
+    text = said[0].text
+    assert "0.05 MB" in text and "cap" in text, text
+
+
+def test_nothing_is_written_under_the_root_by_the_trailer_tools(trailer, trailer_library):
+    before = _snapshot(trailer_library)
+    track = _one(trailer, "sixty")["track_id"]
+    _call(trailer, "music_analyze", {"track_id": track})
+    _call(trailer, "music_get_track", {"track_id": track, "fit_seconds": 8, "tempo": 1.5,
+                                       "normalize_lufs": -16})
+    _call(trailer, "music_compose", {"segments": _segments(trailer), "normalize_lufs": -14})
+    assert _snapshot(trailer_library) == before
+
+
 @pytest.mark.parametrize("where", ["missing", "unset"])
 def test_a_missing_root_is_said_in_words(load_server, monkeypatch, tmp_path, where):
     if where == "missing":

@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -1595,6 +1596,218 @@ def _safe_name(value: str) -> str:
     return re.sub(r"[^\w\- ]+", "", value, flags=re.UNICODE).strip().replace(" ", "-") or "track"
 
 
+# A value outside these is refused by name rather than clamped, so the caller
+# learns that what it asked for is not what it would have got.
+GAIN_DB_RANGE = (-20.0, 10.0)
+NORMALIZE_LUFS_RANGE = (-40.0, -5.0)
+TEMPO_RANGE = (0.5, 2.0)
+CROSSFADE_RANGE = (0.0, 10.0)
+MAX_SEGMENTS = 12
+# ebur128's absolute gate. Digital silence reads -120.7 LUFS; below the gate
+# every value means the same thing, so the curve is floored here.
+LOUDNESS_FLOOR = -70.0
+SILENCE_DB, SILENCE_MIN_SECONDS = -40, 0.5
+POINT_SPACING_SECONDS = 5.0
+MAX_QUIET_POINTS, MAX_PEAKS = 12, 8
+TRUE_PEAK_CEILING_DB = -1.5
+OUT_RATE = 44100
+
+# (path, mtime_ns, size) -> music_analyze's answer for that file.
+_analysis_cache: Dict[tuple, Dict[str, Any]] = {}
+
+_R128_FRAME_RE = re.compile(r"pts_time:\s*([0-9.]+)")
+_R128_S_RE = re.compile(r"lavfi\.r128\.S=(\S+)")
+_R128_I_RE = re.compile(r"^\s*I:\s*(\S+) LUFS", re.M)
+_R128_PEAK_RE = re.compile(r"^\s*Peak:\s*(\S+) dBFS", re.M)
+_SILENCE_START_RE = re.compile(r"silence_start:\s*(\S+)")
+_SILENCE_END_RE = re.compile(r"silence_end:\s*([^\s|]+)")
+_LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.S)
+
+
+class MusicRefused(Exception):
+    """A caller's input that is refused. The message names the parameter."""
+
+
+def _in_range(name: str, value: Optional[float], bounds: tuple, unit: str = "") -> None:
+    if value is None:
+        return
+    lo, hi = bounds
+    if not lo <= float(value) <= hi:
+        raise MusicRefused(f"{name} must be from {lo:g} to {hi:g}{unit}, not {float(value):g}.")
+
+
+def _find_track(real_root: str, tracks: List[Dict[str, Any]], track_id: str,
+                where: str = "") -> tuple:
+    """(track, path) for a track_id the current scan produced; MusicRefused otherwise.
+    `where` prefixes the message when the id sits inside a larger argument."""
+    if not _TRACK_ID_RE.match(track_id or ""):
+        raise MusicRefused(f"{where}That is not a track_id. Take one from music_search; a "
+                           "file path is never accepted.")
+    track = next((t for t in tracks if t["track_id"] == track_id), None)
+    if track is None:
+        raise MusicRefused(f"{where}No track has the track_id {track_id} in the Music folder "
+                           "now. Search again with music_search.")
+    path = os.path.join(real_root, *track["_rel"].split("/"))
+    if not _inside(real_root, path):
+        raise MusicRefused(f"{where}That track_id points outside the Music folder and is "
+                           "refused.")
+    return track, path
+
+
+def _finite(text: str) -> Optional[float]:
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _extrema(values: List[float], lowest: bool) -> List[tuple]:
+    """(at_seconds, value) for each local minimum (or maximum) of a per-second
+    curve. A flat run counts once, at its middle; a run at either end of the
+    track counts if its one neighbour is higher (lower)."""
+    runs = []
+    i = 0
+    while i < len(values):
+        j = i
+        while j + 1 < len(values) and values[j + 1] == values[i]:
+            j += 1
+        runs.append((i, j, values[i]))
+        i = j + 1
+    found = []
+    for n, (i, j, v) in enumerate(runs):
+        sides = [runs[n - 1][2] if n > 0 else None,
+                 runs[n + 1][2] if n + 1 < len(runs) else None]
+        if sides == [None, None]:
+            continue
+        if all(s is None or (s > v if lowest else s < v) for s in sides):
+            found.append(((i + j) / 2 + 0.5, v))
+    return found
+
+
+def _spaced(points: List[tuple], lowest: bool, limit: int) -> List[Dict[str, float]]:
+    """The most extreme points that sit at least POINT_SPACING_SECONDS apart, in time order."""
+    chosen: List[tuple] = []
+    for at, v in sorted(points, key=lambda p: (p[1] if lowest else -p[1], p[0])):
+        if all(abs(at - c[0]) >= POINT_SPACING_SECONDS for c in chosen):
+            chosen.append((at, v))
+            if len(chosen) == limit:
+                break
+    return [{"at_seconds": round(at, 1), "lufs": v} for at, v in sorted(chosen)]
+
+
+async def _analyze_path(path: str, duration: Optional[float]) -> Dict[str, Any]:
+    """The loudness shape of one file, from a single ffmpeg pass of ebur128 and
+    silencedetect. Cached until the file changes."""
+    st = os.stat(path)
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key in _analysis_cache:
+        return _analysis_cache[key]
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", path, "-map", "0:a:0",
+           "-af", ("ebur128=peak=true:metadata=1,ametadata=mode=print:key=lavfi.r128.S,"
+                   f"silencedetect=n={SILENCE_DB}dB:d={SILENCE_MIN_SECONDS}"),
+           "-f", "null", "-"]
+    code, _, err = await _run(cmd, timeout=300.0)
+    text = (err or b"").decode(errors="replace")
+    if code != 0:
+        raise RuntimeError(text[-300:] or "ffmpeg could not measure this track")
+
+    # ebur128 reports every 100 ms; each S value is the 3 s window ending there.
+    short_term: List[float] = []
+    silences: List[Dict[str, float]] = []
+    opened: Optional[float] = None
+    for line in text.splitlines():
+        s = _R128_S_RE.search(line)
+        if s:
+            value = _finite(s.group(1))
+            short_term.append(LOUDNESS_FLOOR if value is None else max(value, LOUDNESS_FLOOR))
+            continue
+        start = _SILENCE_START_RE.search(line)
+        if start:
+            opened = max(_finite(start.group(1)) or 0.0, 0.0)
+            continue
+        end = _SILENCE_END_RE.search(line)
+        if end and opened is not None:
+            silences.append({"start": round(opened, 2),
+                             "end": round(_finite(end.group(1)) or opened, 2)})
+            opened = None
+    length = duration or len(short_term) / 10
+    if opened is not None:
+        silences.append({"start": round(opened, 2), "end": round(length, 2)})
+
+    # One value per second: the 3 s window centred on that second, which is the
+    # one ending 2 s after the second starts. ebur128 has no short-term value
+    # until 3 s have played, so the first second takes the first full window,
+    # and the last seconds take the last window.
+    loudness: List[float] = []
+    if short_term:
+        for k in range(int(math.ceil(length - 1e-6))):
+            ends = min(max(k + 2, 3), length)
+            frame = min(max(int(round(ends * 10)) - 1, 0), len(short_term) - 1)
+            loudness.append(round(short_term[frame], 1))
+
+    integrated = _R128_I_RE.findall(text)
+    peak = _R128_PEAK_RE.findall(text)
+    shape = {
+        "duration_seconds": round(length, 2),
+        "integrated_lufs": _finite(integrated[-1]) if integrated else None,
+        "true_peak_db": _finite(peak[-1]) if peak else None,
+        "loudness": loudness,
+        "silences": silences,
+        "quiet_points": _spaced(_extrema(loudness, True), True, MAX_QUIET_POINTS),
+        "peaks": _spaced(_extrema(loudness, False), False, MAX_PEAKS),
+    }
+    _analysis_cache[key] = shape
+    return shape
+
+
+def _codec_for(fmt: str, kbps: Optional[int]) -> tuple:
+    """(ffmpeg codec arguments, how the text names it)."""
+    if fmt == "mp3":
+        kbps = min(kbps or MAX_MP3_KBPS, MAX_MP3_KBPS)
+        return ["-c:a", "libmp3lame", "-b:a", f"{kbps}k"], f"MP3 {kbps} kbps"
+    return ["-c:a", "pcm_s16le"], "WAV 16-bit PCM"
+
+
+def _over_cap(what: str, seconds: float, size: int, fmt: str) -> str:
+    fits = int(seconds * VIDEO_CLIP_MAX_MB * 1024 * 1024 / size * 0.9)
+    return (f"{what} ({seconds:.1f}s) is {size / 1048576:.1f} MB as {fmt}, over the "
+            f"{VIDEO_CLIP_MAX_MB:g} MB cap. Ask for about {max(fits, 1)}s at a time"
+            + (", or mp3 instead of wav." if fmt == "wav" else "."))
+
+
+async def _render(inputs: List[str], graph: str, post: List[str],
+                  normalize_lufs: Optional[float], out_path: str, codec_args: List[str]) -> None:
+    """Run ffmpeg over `graph`, a filter graph whose result is labelled [mix],
+    then the filters in `post`. With normalize_lufs a first pass measures [mix]
+    and the second applies loudnorm with those measurements, which makes the
+    change one linear gain wherever the true-peak ceiling allows it."""
+    head = ["ffmpeg", "-nostdin", "-hide_banner", "-nostats"]
+    tail = list(post)
+    if normalize_lufs is not None:
+        target = f"I={normalize_lufs:g}:TP={TRUE_PEAK_CEILING_DB:g}:LRA=20"
+        code, _, err = await _run(
+            head + inputs + ["-filter_complex",
+                             f"{graph};[mix]loudnorm={target}:print_format=json[out]",
+                             "-map", "[out]", "-f", "null", "-"], timeout=300.0)
+        text = (err or b"").decode(errors="replace")
+        found = _LOUDNORM_JSON_RE.findall(text)
+        if code != 0 or not found:
+            raise RuntimeError(text[-300:] or "loudnorm measured nothing")
+        m = json.loads(found[-1])
+        if _finite(m["input_i"]) is not None:  # silence has no loudness to move
+            tail = [f"loudnorm={target}:measured_I={m['input_i']}:measured_TP={m['input_tp']}"
+                    f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
+                    f":offset={m['target_offset']}:linear=true",
+                    f"aresample={OUT_RATE}"] + tail
+    cmd = (head + ["-loglevel", "error"] + inputs
+           + ["-filter_complex", f"{graph};[mix]{','.join(tail) or 'anull'}[out]",
+              "-map", "[out]"] + codec_args + ["-y", out_path])
+    code, _, err = await _run(cmd, timeout=300.0)
+    if code != 0 or not os.path.exists(out_path):
+        raise RuntimeError((err or b"").decode(errors="replace")[-300:] or "ffmpeg made no file")
+
+
 @mcp.tool(
     name="music_search",
     annotations={
@@ -1672,13 +1885,27 @@ async def music_get_track(
     fade_in_seconds: Annotated[float, Field(description="Fade in from silence.", ge=0)] = 0,
     fade_out_seconds: Annotated[float, Field(description="Fade out to silence.", ge=0)] = 0,
     format: Annotated[str, Field(description="mp3 or wav, for a cut.")] = "mp3",
+    gain_db: Annotated[Optional[float], Field(
+        description="Raise or lower the level, -20 to +10 dB. Not with normalize_lufs.")] = None,
+    normalize_lufs: Annotated[Optional[float], Field(
+        description="Set the integrated loudness, -40 to -5 LUFS (-14 suits streaming), by "
+                    "a two-pass loudnorm. Not with gain_db.")] = None,
+    tempo: Annotated[Optional[float], Field(
+        description="Play faster or slower, 0.5 to 2.0, keeping the pitch. 1.25 turns 20s "
+                    "of the track into 16s.")] = None,
+    fit_seconds: Annotated[Optional[float], Field(
+        description="Return exactly this many seconds, starting at start_seconds (or 0). "
+                    "The music fades out from the quiet point (see music_analyze) nearest "
+                    "the end, or over the last seconds if none is near. Not with "
+                    "end_seconds.")] = None,
 ) -> list:
     """Return a track as an audio FILE, whole or a window of it with fades.
 
     For editing: the audio arrives as an embedded resource a client saves to disk,
-    the same way immich_get_video_clip delivers video. With no window and no fade
-    it is the original file byte for byte. A cut is mp3 at the source's bitrate
-    (at most 320k), or wav.
+    the same way immich_get_video_clip delivers video. With no window, fade or
+    other option it is the original file byte for byte. A cut is mp3 at the
+    source's bitrate (at most 320k), or wav. gain_db, normalize_lufs, tempo and
+    fit_seconds shape the cut; music_analyze says where its quiet points are.
 
     The file is capped at MCP_VIDEO_CLIP_MAX_MB, as video clips are; a whole track
     over it is refused with its size, and a window is the way through.
@@ -1697,18 +1924,22 @@ async def music_get_track(
         fmt = (format or "mp3").strip().lower()
         if fmt not in MUSIC_FORMATS:
             return say(f"format must be mp3 or wav, not {format!r}.")
+        if gain_db is not None and normalize_lufs is not None:
+            return say("gain_db and normalize_lufs cannot be combined: normalize_lufs sets "
+                       "the level itself. Pass one of them.")
+        _in_range("gain_db", gain_db, GAIN_DB_RANGE, " dB")
+        _in_range("normalize_lufs", normalize_lufs, NORMALIZE_LUFS_RANGE, " LUFS")
+        _in_range("tempo", tempo, TEMPO_RANGE)
+        if fit_seconds is not None:
+            if fit_seconds <= 0:
+                return say(f"fit_seconds must be more than 0, not {fit_seconds:g}.")
+            if end_seconds is not None:
+                return say("fit_seconds sets where the cut ends, so it cannot be combined "
+                           "with end_seconds. Pass start_seconds and fit_seconds.")
         if not _TRACK_ID_RE.match(track_id or ""):
             _music_root()  # a missing folder is the more useful thing to say
-            return say("That is not a track_id. Take one from music_search; a file path "
-                       "is never accepted.")
         real_root, tracks = await _music_index()
-        track = next((t for t in tracks if t["track_id"] == track_id), None)
-        if track is None:
-            return say(f"No track has the track_id {track_id} in the Music folder now. "
-                       "Search again with music_search.")
-        path = os.path.join(real_root, *track["_rel"].split("/"))
-        if not _inside(real_root, path):
-            return say("That track_id points outside the Music folder and is refused.")
+        track, path = _find_track(real_root, tracks, track_id)
 
         title = track["title"] or "track"
         artist = track["artist"] or "unknown artist"
@@ -1718,8 +1949,11 @@ async def music_get_track(
         base_name = _safe_name(f"{artist} - {title}")
         uri_base = f"music://track/{track_id}"
 
+        speed = float(tempo) if tempo is not None else 1.0
         cutting = (start_seconds is not None or end_seconds is not None
                    or fade_in_seconds or fade_out_seconds
+                   or gain_db is not None or normalize_lufs is not None
+                   or speed != 1.0 or fit_seconds is not None
                    or MUSIC_EXTENSIONS.get(source_ext) != MUSIC_FORMATS[fmt])
         if not cutting:
             size = os.path.getsize(path)
@@ -1744,76 +1978,324 @@ async def music_get_track(
                         blob=base64.b64encode(data).decode("ascii")))]
 
         lo = float(start_seconds) if start_seconds is not None else 0.0
-        hi = float(end_seconds) if end_seconds is not None else duration
-        if hi is None:
-            return say("The length of this track could not be read, so pass end_seconds.")
-        if duration:
-            if lo >= duration:
-                return say(f"start_seconds {lo:.2f} is past the end of this "
-                           f"{duration:.2f}s track.")
-            hi = min(hi, duration)
-        if hi <= lo:
-            return say(f"The window is empty: start {lo:.2f}s is not before end {hi:.2f}s.")
-        span = hi - lo
+        if duration and lo >= duration:
+            return say(f"start_seconds {lo:.2f} is past the end of this "
+                       f"{duration:.2f}s track.")
         fin, fout = float(fade_in_seconds or 0), float(fade_out_seconds or 0)
-        if fin + fout > span:
+        fit_said = ""
+        if fit_seconds is not None:
+            # Work out the source window that fills fit_seconds at this tempo,
+            # then where in it the music should start to fade.
+            fit = float(fit_seconds)
+            target = lo + fit * speed
+            hi = min(target, duration) if duration else target
+            shape = await _analyze_path(path, duration)
+            # A quiet point in the first half would fade out most of the cut.
+            near = [q["at_seconds"] for q in shape["quiet_points"]
+                    if lo + fit * speed / 2 <= q["at_seconds"] < hi]
+            heard = (hi - lo) / speed
+            least = min(2.0, fit / 3)
+            if near:
+                quiet = max(near)
+                fout = min(max(fout, (hi - quiet) / speed, least), heard)
+                fit_said = (f", fitted to {fit:g}s: the music fades out from the quiet point "
+                            f"at {_mmss(quiet)}")
+            else:
+                fout = min(max(fout, min(3.0, fit / 3)), heard)
+                fit_said = (f", fitted to {fit:g}s: no quiet point near the end, so it fades "
+                            f"out over the last {fout:.1f}s")
+            if heard < fit - 0.01:
+                fit_said += f", then {fit - heard:.1f}s of silence where the track runs out"
+            span = fit
+        else:
+            hi = float(end_seconds) if end_seconds is not None else duration
+            if hi is None:
+                return say("The length of this track could not be read, so pass end_seconds.")
+            if duration:
+                hi = min(hi, duration)
+            if hi <= lo:
+                return say(f"The window is empty: start {lo:.2f}s is not before end "
+                           f"{hi:.2f}s.")
+            heard = span = (hi - lo) / speed
+        if fin + fout > heard:
             return say(f"The fades ({fin:g}s in, {fout:g}s out) are longer than the "
-                       f"{span:.2f}s window.")
+                       f"{heard:.2f}s window.")
 
         filters = []
+        if speed != 1.0:
+            filters.append(f"atempo={speed:g}")
+        if gain_db:
+            filters.append(f"volume={float(gain_db):g}dB")
         if fin:
             filters.append(f"afade=t=in:st=0:d={fin:.3f}")
         if fout:
-            filters.append(f"afade=t=out:st={span - fout:.3f}:d={fout:.3f}")
-        if fmt == "mp3":
-            kbps = min(track["bitrate_kbps"] or MAX_MP3_KBPS, MAX_MP3_KBPS)
-            codec_args = ["-c:a", "libmp3lame", "-b:a", f"{kbps}k"]
-            codec_said = f"MP3 {kbps} kbps"
-        else:
-            codec_args = ["-c:a", "pcm_s16le"]
-            codec_said = "WAV 16-bit PCM"
+            filters.append(f"afade=t=out:st={heard - fout:.3f}:d={fout:.3f}")
+        post = ([f"apad=whole_dur={span:.3f}", f"atrim=duration={span:.3f}"]
+                if fit_seconds is not None else [])
+        codec_args, codec_said = _codec_for(fmt, track["bitrate_kbps"])
 
         with tempfile.TemporaryDirectory() as tmp:
             out_path = os.path.join(tmp, f"cut.{fmt}")
-            cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-                   "-ss", f"{lo:.3f}", "-i", path, "-t", f"{span:.3f}",
-                   "-map", "0:a:0", "-vn"]
-            if filters:
-                cmd += ["-af", ",".join(filters)]
-            cmd += codec_args + ["-y", out_path]
+            inputs = ["-ss", f"{lo:.3f}", "-t", f"{hi - lo:.3f}", "-i", path]
+            graph = f"[0:a:0]{','.join(filters) or 'anull'}[mix]"
             try:
-                code, _, err = await _run(cmd, timeout=300.0)
+                await _render(inputs, graph, post, normalize_lufs, out_path, codec_args)
             except asyncio.TimeoutError:
                 return say(f"Cutting {span:.0f}s took longer than five minutes and was "
                            "stopped. Ask for a shorter window.")
-            if code != 0 or not os.path.exists(out_path):
-                raise RuntimeError((err or b"").decode(errors="replace")[-300:]
-                                   or "ffmpeg made no cut")
             size = os.path.getsize(out_path)
             if size > cap:
-                fits = int(span * cap / size * 0.9)
-                return say(
-                    f"This window ({span:.1f}s) is {size / 1048576:.1f} MB as {fmt}, over the "
-                    f"{VIDEO_CLIP_MAX_MB:g} MB cap. Ask for about {max(fits, 1)}s at a time"
-                    + (", or mp3 instead of wav." if fmt == "wav" else "."))
+                return say(_over_cap("This window", span, size, fmt))
             with open(out_path, "rb") as fh:
                 data = fh.read()
 
         name = f"{base_name}-{lo:.0f}-{hi:.0f}.{fmt}"
-        fades = []
+        shaped = []
         if fin:
-            fades.append(f"{fin:g}s fade in")
-        if fout:
-            fades.append(f"{fout:g}s fade out")
-        said = (f"{title} by {artist}: {_mmss(lo)} to {_mmss(hi)} ({span:.2f}s) of "
-                f"{_mmss(duration)}, {size / 1048576:.1f} MB, {codec_said}"
-                + (f", {' and '.join(fades)}" if fades else "")
+            shaped.append(f"{fin:g}s fade in")
+        if fout and fit_seconds is None:
+            shaped.append(f"{fout:g}s fade out")
+        if speed != 1.0:
+            shaped.append(f"tempo {speed:g}x")
+        if gain_db:
+            shaped.append(f"gain {float(gain_db):+g} dB")
+        if normalize_lufs is not None:
+            shaped.append(f"normalized to {float(normalize_lufs):g} LUFS")
+        said = (f"{title} by {artist}: {_mmss(lo)} to {_mmss(hi)} of {_mmss(duration)}, "
+                f"{span:.2f}s long, {size / 1048576:.1f} MB, {codec_said}"
+                + (f", {', '.join(shaped)}" if shaped else "") + fit_said
                 + f". Suggested file name: {name}.")
         return [TextContent(type="text", text=said),
                 EmbeddedResource(type="resource", resource=BlobResourceContents(
                     uri=f"{uri_base}/{name}", mimeType=MUSIC_FORMATS[fmt],
                     blob=base64.b64encode(data).decode("ascii")))]
+    except MusicRefused as exc:
+        return say(str(exc))
     except MusicUnavailable as exc:
+        return say(str(exc))
+    except FFmpegMissing:
+        return say("ffmpeg is not installed in this container; rebuild the image.")
+    except Exception as exc:  # noqa: BLE001
+        return say(_error(exc))
+
+
+@mcp.tool(
+    name="music_analyze",
+    annotations={
+        "title": "See the shape of a track: loudness, silences, quiet points, peaks",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def music_analyze(
+    track_id: Annotated[str, Field(description="A track_id from music_search.")],
+) -> str:
+    """The loudness shape of a track, for choosing where to cut without listening.
+
+    quiet_points are the dips of the loudness curve, at least 5s apart: natural
+    places to start or end a cut (music_get_track's fit_seconds ends on one).
+    peaks are the loudest moments, at least 5s apart: the climaxes. Measured by
+    ffmpeg's ebur128 and silencedetect.
+
+    Returns:
+        str: JSON {"track_id", "title", "artist", "duration_seconds",
+        "integrated_lufs", "true_peak_db", "loudness": [short-term LUFS for each
+        second, floored at -70], "silences": [{"start", "end"}] (below -40 dB for
+        0.5s or more), "quiet_points": [{"at_seconds", "lufs"}] (up to 12),
+        "peaks": [{"at_seconds", "lufs"}] (up to 8)}. On failure, why.
+    """
+    try:
+        if not _TRACK_ID_RE.match(track_id or ""):
+            _music_root()
+        real_root, tracks = await _music_index()
+        track, path = _find_track(real_root, tracks, track_id)
+        try:
+            shape = await _analyze_path(path, track["duration_seconds"])
+        except asyncio.TimeoutError:
+            return "Measuring this track took longer than five minutes and was stopped."
+        return json.dumps({"track_id": track_id, "title": track["title"],
+                           "artist": track["artist"], **shape}, ensure_ascii=False)
+    except (MusicRefused, MusicUnavailable) as exc:
+        return str(exc)
+    except FFmpegMissing:
+        return "ffmpeg is not installed in this container; rebuild the image."
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+class MusicSegment(BaseModel):
+    """One cut of a soundtrack."""
+    model_config = ConfigDict(extra="forbid")
+
+    track_id: str = Field(description="A track_id from music_search.")
+    start_seconds: float = Field(description="Where the cut starts in its track.")
+    end_seconds: float = Field(description="Where the cut ends in its track.")
+    gain_db: Optional[float] = Field(default=None,
+                                     description="This cut's level, -20 to +10 dB.")
+
+
+@mcp.tool(
+    name="music_compose",
+    annotations={
+        "title": "Join cuts of tracks into one soundtrack file",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def music_compose(
+    segments: Annotated[List[MusicSegment], Field(
+        description="1 to 12 cuts in playing order, from any tracks.")],
+    crossfade_seconds: Annotated[float, Field(
+        description="Overlap between neighbouring cuts, 0 to 10s. 0 butts them together.")] = 2,
+    fade_in_seconds: Annotated[float, Field(description="Fade in at the start.")] = 0,
+    fade_out_seconds: Annotated[float, Field(description="Fade out at the end.")] = 3,
+    normalize_lufs: Annotated[Optional[float], Field(
+        description="Set the whole result's loudness, -40 to -5 LUFS, by a two-pass "
+                    "loudnorm.")] = None,
+    format: Annotated[str, Field(description="mp3 or wav.")] = "mp3",
+) -> list:
+    """Return one soundtrack FILE made of several cuts joined with crossfades.
+
+    Each cut is a window of a track from music_search, with its own gain if
+    asked; music_analyze shows where a track's quiet points and peaks are.
+    Neighbours overlap by crossfade_seconds, so the result is the sum of the
+    cuts less one crossfade per join. It arrives as music_get_track's does, an
+    embedded resource under the same MCP_VIDEO_CLIP_MAX_MB cap.
+
+    Returns:
+        list: a TextContent line (total length, each segment and where it begins
+        in the result, size, codec, suggested file name), then an
+        EmbeddedResource with the audio. On failure, a single TextContent saying why.
+    """
+    import tempfile
+
+    def say(text: str) -> list:
+        return [TextContent(type="text", text=text)]
+
+    try:
+        fmt = (format or "mp3").strip().lower()
+        if fmt not in MUSIC_FORMATS:
+            return say(f"format must be mp3 or wav, not {format!r}.")
+        count = len(segments or [])
+        if not 1 <= count <= MAX_SEGMENTS:
+            return say(f"segments must hold 1 to {MAX_SEGMENTS} cuts, not {count}.")
+        _in_range("crossfade_seconds", crossfade_seconds, CROSSFADE_RANGE, "s")
+        _in_range("normalize_lufs", normalize_lufs, NORMALIZE_LUFS_RANGE, " LUFS")
+        fin, fout = float(fade_in_seconds or 0), float(fade_out_seconds or 0)
+        if fin < 0 or fout < 0:
+            return say("fade_in_seconds and fade_out_seconds cannot be negative.")
+
+        real_root, tracks = await _music_index()
+        cuts = []
+        for i, seg in enumerate(segments):
+            where = f"segments[{i}]"
+            track, path = _find_track(real_root, tracks, seg.track_id, f"{where}.track_id: ")
+            _in_range(f"{where}.gain_db", seg.gain_db, GAIN_DB_RANGE, " dB")
+            lo, hi = float(seg.start_seconds), float(seg.end_seconds)
+            duration = track["duration_seconds"]
+            if lo < 0:
+                return say(f"{where}.start_seconds cannot be negative.")
+            if duration and lo >= duration:
+                return say(f"{where}.start_seconds {lo:g} is past the end of this "
+                           f"{duration:.2f}s track.")
+            if duration:
+                hi = min(hi, duration)
+            if hi <= lo:
+                return say(f"{where}.end_seconds {seg.end_seconds:g} is not after "
+                           f"start_seconds {lo:g}.")
+            cuts.append({"track": track, "path": path, "lo": lo, "hi": hi, "span": hi - lo,
+                         "gain": float(seg.gain_db or 0)})
+
+        fade = float(crossfade_seconds) if count > 1 else 0.0
+        for i, cut in enumerate(cuts):
+            joins = (i > 0) + (i < count - 1)
+            if fade * joins > cut["span"] + 1e-6:
+                return say(f"crossfade_seconds {fade:g} is too long for segments[{i}], which "
+                           f"is {cut['span']:.2f}s: it overlaps {joins} neighbour"
+                           f"{'s' if joins > 1 else ''}, so it needs at least "
+                           f"{fade * joins:g}s.")
+        begins, at = [], 0.0
+        for cut in cuts:
+            begins.append(at)
+            at += cut["span"] - fade
+        total = at + fade
+        if fin + fout > total:
+            return say(f"The fades ({fin:g}s in, {fout:g}s out) are longer than the "
+                       f"{total:.2f}s result.")
+
+        inputs: List[str] = []
+        parts: List[str] = []
+        for i, cut in enumerate(cuts):
+            inputs += ["-ss", f"{cut['lo']:.3f}", "-t", f"{cut['span']:.3f}", "-i", cut["path"]]
+            level = f",volume={cut['gain']:g}dB" if cut["gain"] else ""
+            parts.append(f"[{i}:a:0]aresample={OUT_RATE},"
+                         f"aformat=sample_fmts=fltp:channel_layouts=stereo{level}[s{i}]")
+        if count == 1:
+            parts.append("[s0]anull[joined]")
+        elif fade > 0:
+            prev = "s0"
+            for i in range(1, count):
+                label = "joined" if i == count - 1 else f"x{i}"
+                parts.append(f"[{prev}][s{i}]acrossfade=d={fade:.3f}:c1=tri:c2=tri[{label}]")
+                prev = label
+        else:
+            parts.append("".join(f"[s{i}]" for i in range(count))
+                         + f"concat=n={count}:v=0:a=1[joined]")
+        fades = []
+        if fin:
+            fades.append(f"afade=t=in:st=0:d={fin:.3f}")
+        if fout:
+            fades.append(f"afade=t=out:st={total - fout:.3f}:d={fout:.3f}")
+        parts.append(f"[joined]{','.join(fades) or 'anull'}[mix]")
+        codec_args, codec_said = _codec_for(
+            fmt, max((c["track"]["bitrate_kbps"] or MAX_MP3_KBPS) for c in cuts))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, f"soundtrack.{fmt}")
+            try:
+                await _render(inputs, ";".join(parts), [], normalize_lufs, out_path,
+                              codec_args)
+            except asyncio.TimeoutError:
+                return say(f"Making {total:.0f}s took longer than five minutes and was "
+                           "stopped. Ask for fewer or shorter segments.")
+            size = os.path.getsize(out_path)
+            if size > VIDEO_CLIP_MAX_MB * 1024 * 1024:
+                return say(_over_cap("This soundtrack", total, size, fmt))
+            with open(out_path, "rb") as fh:
+                data = fh.read()
+
+        listed = "; ".join(
+            f"{i + 1}) {c['track']['title'] or 'track'} by "
+            f"{c['track']['artist'] or 'unknown artist'} {_mmss(c['lo'])}-{_mmss(c['hi'])}"
+            + (f" at {c['gain']:+g} dB" if c["gain"] else "")
+            + f", begins at {_mmss(b)}"
+            for i, (c, b) in enumerate(zip(cuts, begins)))
+        shaped = [f"{fade:g}s crossfades" if count > 1 and fade else
+                  ("butt joins" if count > 1 else "")]
+        if fin:
+            shaped.append(f"{fin:g}s fade in")
+        if fout:
+            shaped.append(f"{fout:g}s fade out")
+        if normalize_lufs is not None:
+            shaped.append(f"normalized to {float(normalize_lufs):g} LUFS")
+        shaped = [s for s in shaped if s]
+        name = f"soundtrack-{total:.0f}s.{fmt}"
+        digest = hashlib.sha256(json.dumps(
+            [[c["track"]["track_id"], c["lo"], c["hi"], c["gain"]] for c in cuts]
+            + [fade, fin, fout, normalize_lufs, fmt]).encode()).hexdigest()[:16]
+        said = (f"Soundtrack of {count} segment{'s' if count > 1 else ''}, {_mmss(total)} "
+                f"({total:.2f}s), {size / 1048576:.1f} MB, {codec_said}"
+                + (f", {', '.join(shaped)}" if shaped else "")
+                + f". Segments: {listed}. Suggested file name: {name}.")
+        return [TextContent(type="text", text=said),
+                EmbeddedResource(type="resource", resource=BlobResourceContents(
+                    uri=f"music://compose/{digest}/{name}", mimeType=MUSIC_FORMATS[fmt],
+                    blob=base64.b64encode(data).decode("ascii")))]
+    except (MusicRefused, MusicUnavailable) as exc:
         return say(str(exc))
     except FFmpegMissing:
         return say("ffmpeg is not installed in this container; rebuild the image.")

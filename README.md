@@ -25,7 +25,9 @@ you: "has the hoya put out new growth since June?"
 | `immich_get_video_transcript` | what is said in a video, one timestamped line per stretch of speech, transcribed on this machine | read |
 | `immich_list_recent_videos` | the newest videos in the library, filed or not - "the one I just uploaded" | read |
 | `music_search` | tracks in the Music folder by title, artist, album or path; with no query, the albums | read |
-| `music_get_track` | a track as an audio file - the original byte for byte, or a window with fades as mp3 or wav | read |
+| `music_get_track` | a track as an audio file - the original byte for byte, or a window with fades, gain or loudness, tempo, or fitted to a length, as mp3 or wav | read |
+| `music_analyze` | a track's shape for a model that cannot listen: loudness per second, silences, quiet points, peaks | read |
+| `music_compose` | one audio file from up to 12 cuts of any tracks, joined with crossfades | read |
 | `immich_upload_image` | add an image and file it under an album **by name**, created if absent | full |
 | `immich_create_album` | create an empty album | full |
 | `immich_add_to_album` | add existing assets to an album | full |
@@ -133,7 +135,13 @@ music_search("")                                    -> the albums
 music_search("hedwig")                              -> tracks, each with a track_id
 music_get_track(track_id)                           -> the original file, byte for byte
 music_get_track(track_id, start_seconds=30, end_seconds=60, fade_in_seconds=1, fade_out_seconds=2)
+music_analyze(track_id)                             -> loudness per second, silences, quiet points, peaks
+music_get_track(track_id, start_seconds=12, fit_seconds=30, normalize_lufs=-14)
+music_get_track(track_id, start_seconds=0, end_seconds=20, tempo=1.25, gain_db=-3)
+music_compose([{track_id, start_seconds, end_seconds, gain_db?}, ...], crossfade_seconds=2)
 ```
+
+A model cannot listen, so `music_analyze` describes the track instead: its integrated loudness and true peak, the short-term loudness of every second, the silences (below -40 dB for half a second or more), up to 12 quiet points - dips of the loudness curve at least 5 s apart, where a cut can start or end - and up to 8 peaks, the loudest moments. `fit_seconds` returns exactly that many seconds; the music fades out from the quiet point nearest the end, if one lies in the second half of the cut, or else over the last three seconds, and silence fills whatever the track does not. `tempo` (0.5 to 2.0) keeps the pitch. `gain_db` (-20 to +10) and `normalize_lufs` (-40 to -5, two-pass `loudnorm`) are one or the other. `music_compose` joins 1 to 12 cuts, from any tracks, with crossfades, a fade in and out over the whole, and an optional loudness target; its text says where each cut begins in the result. A value out of range is refused, naming the parameter.
 
 Tags (title, artist, album, track, year) are read by `ffprobe`; a file without them is named from `artist/album/NN - title.mp3`. A `track_id` is a hash of the file's path under the root, stable across calls; a path is never accepted in its place, and a file whose real path - every link followed - leaves the root is neither listed nor served. A cut is mp3 at the source's bitrate (at most 320k) or `format="wav"`, made in a temporary directory: nothing writes under the root. The answer is capped at `MCP_VIDEO_CLIP_MAX_MB`, like a video clip; a whole track over it is refused with its size and a window that should fit.
 
