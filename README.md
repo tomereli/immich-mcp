@@ -20,6 +20,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_list_assets` | assets in an album, `newest`/`oldest`, paginated, each with `days_ago` | read |
 | `immich_get_image` | one photo as an MCP **image content block**, resized, JPEG | read |
 | `immich_get_asset_metadata` | date, dimensions, size, camera, album membership — plus duration/fps/rotation for video | read |
+| `immich_search` | the whole library by what is in the picture (CLIP), country, city, person, date range, album and type, combined; each entry with its place | read |
 | `immich_list_unfiled_assets` | photos in no album yet — the inbox a phone's auto-backup fills | read |
 | `immich_get_video_frames` | still frames from a video at chosen timestamps, as images | read |
 | `immich_get_video_transcript` | what is said in a video, one timestamped line per stretch of speech, transcribed on this machine | read |
