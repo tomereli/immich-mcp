@@ -14,5 +14,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY immich_mcp.py .
 
+# Last, so a new commit rebuilds one layer and not the pip install above it.
+ARG BUILD_SHA=dev
+ENV IMMICH_MCP_BUILD_SHA=$BUILD_SHA
+
 EXPOSE 3000
 CMD ["python", "immich_mcp.py"]

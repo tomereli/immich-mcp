@@ -1,0 +1,43 @@
+# The `suite` check: every pull request and every push to main.
+#
+# On GitHub's hosted runner, never the PC: this repository is public, so a
+# pull request here can come from anyone's fork, and its code must not run on
+# a machine with his library on it. `pull_request` (not `pull_request_target`)
+# gives a fork's run no secrets and a read-only token.
+#
+# ops/autodeploy.py reads this check on the commit it is about to put up:
+# green, or nothing is built.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  # a newer push to a PR replaces its run; main's runs are deploy gates and finish
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: server/requirements.txt
+      - name: ffmpeg
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
+      - name: dependencies
+        run: python -m pip install -q -r server/requirements.txt pytest
+      - name: every tool registers, the clip tool cuts a rotated video with sound, the deployer and verify
+        run: python -m pytest -q ops server/tests
