@@ -21,7 +21,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_get_image` | one photo as an MCP **image content block**, resized, JPEG | read |
 | `immich_get_asset_metadata` | date, dimensions, size, camera, album membership — plus duration/fps/rotation for video | read |
 | `immich_search` | the whole library by what is in the picture (CLIP), country, city, person, date range, album and type, combined, leaving out the albums it is told to exclude; each entry with its place | read |
-| `immich_whats_new` | what was uploaded to Immich since a moment (default 7 days), grouped per album with a count and the capture-date range | read |
+| `immich_whats_new` | what was uploaded to Immich since a moment (default 7 days): a summary per album (count, capture-date range, 3 sample ids), or one album's new assets paged with `album_id` (`none` for those in no album) | read |
 | `immich_list_unfiled_assets` | photos in no album yet — the inbox a phone's auto-backup fills | read |
 | `immich_get_video_frames` | still frames from a video at chosen timestamps, as images | read |
 | `immich_get_video_transcript` | what is said in a video, one timestamped line per stretch of speech, transcribed on this machine | read |
