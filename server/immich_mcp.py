@@ -211,8 +211,23 @@ def _days_ago(value: Optional[str]) -> Optional[int]:
 
 async def _album_assets(album_id: str) -> List[Dict[str, Any]]:
     """Immich v3 dropped the assets array from GET /api/albums/<id>; search is the way."""
-    data = await _post_json("/api/search/metadata", {"albumIds": [album_id], "size": 1000})
+    data = await _post_json("/api/search/metadata", {"albumIds": [album_id], "size": 1000,
+                                                       # the place comes from exif (#3)
+                                                       "withExif": True})
     return (data.get("assets") or {}).get("items") or []
+
+
+def _place(exif: Dict[str, Any]) -> Dict[str, Any]:
+    """Where it was taken, as Immich read it: the GPS and its own reverse
+    geocoding. All null when the file carries no position (a screenshot, an
+    image forwarded on WhatsApp) - never guessed from anything else (#3)."""
+    return {
+        "city": exif.get("city"),
+        "state": exif.get("state"),
+        "country": exif.get("country"),
+        "latitude": exif.get("latitude"),
+        "longitude": exif.get("longitude"),
+    }
 
 
 def _summarise(asset: Dict[str, Any]) -> Dict[str, Any]:
@@ -226,6 +241,7 @@ def _summarise(asset: Dict[str, Any]) -> Dict[str, Any]:
         "taken_at_local": _local_iso(taken, asset.get("localDateTime")),
         "days_ago": _days_ago(taken),
         "type": "video" if asset.get("type") == "VIDEO" else "image",
+        **_place(asset.get("exifInfo") or {}),
     }
 
 
@@ -539,7 +555,9 @@ async def immich_list_assets(
           "has_more": bool, "next_offset": int|null,
           "assets": [
             {"asset_id": str, "filename": str, "taken_at": str,
-             "taken_at_local": str|null, "days_ago": int, "type": "image"|"video"}
+             "taken_at_local": str|null, "days_ago": int, "type": "image"|"video",
+             "city", "state", "country": str|null, "latitude", "longitude": float|null}
+          The place is null when the file has no position (screenshots, forwards).
           taken_at is UTC. taken_at_local is the wall-clock time where the photograph
           was taken, with its real offset - prefer it when reporting *when* something
           happened. It is null when Immich has no timezone for the asset (common for
@@ -674,7 +692,9 @@ async def immich_get_asset_metadata(
           "taken_at": str, "taken_at_local": str|null, "timezone": str|null,
           "days_ago": int, "mime_type": str,
           "width": int|null, "height": int|null, "file_size_bytes": int|null,
-          "camera": str|null, "albums": [{"album_id": str, "name": str}]
+          "camera": str|null, "city", "state", "country": str|null,
+          "latitude", "longitude": float|null,
+          "albums": [{"album_id": str, "name": str}]
         }
     """
     try:
@@ -701,6 +721,7 @@ async def immich_get_asset_metadata(
             "height": exif.get("exifImageHeight"),
             "file_size_bytes": exif.get("fileSizeInByte"),
             "camera": exif.get("model"),
+            **_place(exif),
             "albums": [{"album_id": a.get("id"), "name": a.get("albumName")} for a in albums],
         }
 
