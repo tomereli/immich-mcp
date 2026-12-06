@@ -27,10 +27,11 @@ sys.path.insert(0, str(OPS))
 class FakeImmich:
     """GET /api/assets/<id> is the JSON put in `assets`; GET
     /api/assets/<id>/original is the file put in `files`, with Range, the
-    way Immich serves it. Any other GET is answered by `gets[path](query)` and
-    a POST by `posts[path](body)`, each called with what the request carried;
-    `posted` records every POST as (path, body). Every request must carry the
-    API key."""
+    way Immich serves it. Any other GET is answered by `gets[path](query)`, a
+    POST by `posts[path](body)` and a PUT by `puts[path](body)`, each called
+    with what the request carried; `posted` and `put` record them as (path,
+    body). A multipart body is {"multipart": <raw bytes>}. Every request must
+    carry the API key."""
 
     def __init__(self, key: str):
         self.key = key
@@ -39,6 +40,8 @@ class FakeImmich:
         self.gets: dict = {}
         self.posts: dict = {}
         self.posted: list[tuple[str, dict]] = []
+        self.puts: dict = {}
+        self.put: list[tuple[str, dict]] = []
         self.seen: list[str] = []
         fake = self
 
@@ -46,18 +49,30 @@ class FakeImmich:
             def log_message(self, *args):
                 pass
 
-            def do_POST(self):
-                fake.seen.append(self.path)
+            def _body(self):
                 length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
+                raw = self.rfile.read(length)
+                if (self.headers.get("Content-Type") or "").startswith("multipart/"):
+                    return {"multipart": raw}
+                return json.loads(raw or b"{}")
+
+            def _answer(self, routes: dict, log: list):
+                fake.seen.append(self.path)
+                body = self._body()
                 if self.headers.get("x-api-key") != fake.key:
                     return self._send(401, b'{"message":"no key"}', "application/json")
                 path = self.path.split("?")[0]
-                fake.posted.append((path, body))
-                if path in fake.posts:
-                    return self._send(200, json.dumps(fake.posts[path](body)).encode(),
+                log.append((path, body))
+                if path in routes:
+                    return self._send(200, json.dumps(routes[path](body)).encode(),
                                       "application/json")
                 return self._send(404, b"{}", "application/json")
+
+            def do_POST(self):
+                return self._answer(fake.posts, fake.posted)
+
+            def do_PUT(self):
+                return self._answer(fake.puts, fake.put)
 
             def do_GET(self):
                 fake.seen.append(self.path)

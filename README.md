@@ -21,6 +21,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_get_image` | one photo as an MCP **image content block**, resized, JPEG | read |
 | `immich_get_asset_metadata` | date, dimensions, size, camera, album membership — plus duration/fps/rotation for video | read |
 | `immich_search` | the whole library by what is in the picture (CLIP), country, city, person, date range, album and type, combined, leaving out the albums it is told to exclude; each entry with its place | read |
+| `immich_whats_new` | what was uploaded to Immich since a moment (default 7 days), grouped per album with a count and the capture-date range | read |
 | `immich_list_unfiled_assets` | photos in no album yet — the inbox a phone's auto-backup fills | read |
 | `immich_get_video_frames` | still frames from a video at chosen timestamps, as images | read |
 | `immich_get_video_transcript` | what is said in a video, one timestamped line per stretch of speech, transcribed on this machine | read |
@@ -30,6 +31,8 @@ you: "has the hoya put out new growth since June?"
 | `music_analyze` | a track's shape for a model that cannot listen: loudness per second, silences, quiet points, peaks | read |
 | `music_compose` | one audio file from up to 12 cuts of any tracks, joined with crossfades | read |
 | `immich_upload_image` | add an image and file it under an album **by name**, created if absent | full |
+| `immich_sync_google_album` | pull a **shared** Google Photos album into Immich and mirror it into an album, additively; with no url, re-sync every album synced before. Fetches only Google Photos hosts, every redirect checked | full |
+| `immich_sync_status` | a long sync's job: progress, result or failure; and the remembered albums | full |
 | `immich_create_album` | create an empty album | full |
 | `immich_add_to_album` | add existing assets to an album | full |
 | `immich_update_album` | rename an album or change its description | full |
