@@ -104,6 +104,8 @@ That lets a caller trade resolution against frame count deliberately instead of 
 
 Passing an image asset returns a message pointing at `immich_get_image` rather than a decode error.
 
+**A clip as a file: `immich_get_video_clip`.** Frames are for looking; this is for editing. It cuts `start_seconds`-`end_seconds` (the whole video when both are omitted) to an H.264 + AAC mp4 with `+faststart`, the phone's rotation applied to the pixels, and returns it as an MCP embedded resource (`video/mp4`) - a client saves it to disk and hands it to ffmpeg; nothing is a link, because a cloud session cannot reach this machine. `max_height` is the short edge (1080 = 1080p, whichever way the video stands). The file is capped at `MCP_VIDEO_CLIP_MAX_MB` (20; the base64 answer is about a third larger); over it, the refusal says the size and a height to try, worked out from the clip's real short edge (#3).
+
 Requires `ffmpeg` in the image — the Dockerfile installs it. Immich reports only a duration for videos and leaves `exifInfo` empty, so fps, rotation and audio come from `ffprobe`.
 
 ---
