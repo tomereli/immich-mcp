@@ -29,7 +29,7 @@ import httpx
 from PIL import Image as PILImage
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ImageContent, TextContent
+from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
@@ -252,6 +252,11 @@ VIDEO_MAX_LONG_EDGE = 1920
 # happened from a frame stamped with a time it does not show is worse than having
 # no frame at all.
 SEEK_DRIFT_TOLERANCE = 0.2
+
+# A clip comes back as one embedded resource, base64 inside the JSON answer, so
+# its size is the size of the answer. The cap is on the encoded file, and the
+# refusal names a height that would fit (immich-mcp#3).
+VIDEO_CLIP_MAX_MB = float(os.environ.get("MCP_VIDEO_CLIP_MAX_MB", "20"))
 
 # showinfo prints one of these per decoded frame, on stderr.
 _PTS_RE = re.compile(r"pts_time:\s*([0-9]+\.?[0-9]*)")
@@ -985,6 +990,147 @@ async def immich_get_video_frames(
                      f"{SEEK_DRIFT_TOLERANCE}s from the requested moment — see the notes above.")
         out.append(TextContent(type="text", text=tail))
         return out
+    except Exception as exc:  # noqa: BLE001
+        return [TextContent(type="text", text=_error(exc))]
+
+
+@mcp.tool(
+    name="immich_get_video_clip",
+    annotations={
+        "title": "Cut a playable clip, with its sound, out of an Immich video",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def immich_get_video_clip(
+    asset_id: Annotated[str, Field(description="Video asset id from immich_list_assets.")],
+    start_seconds: Annotated[Optional[float], Field(
+        description="Where the clip starts. Omit, with end_seconds, for the whole video.", ge=0
+    )] = None,
+    end_seconds: Annotated[Optional[float], Field(
+        description="Where the clip ends. Omit for the end of the video.", ge=0
+    )] = None,
+    max_height: Annotated[int, Field(
+        description="The p in 1080p: the SHORT edge, whichever way the video stands, so a "
+                    "vertical phone video at 1080 comes back 1080 wide. Never upscaled.",
+        ge=144, le=2160,
+    )] = 1080,
+    audio: Annotated[bool, Field(description="Keep the sound (AAC). False drops it.")] = True,
+) -> list:
+    """Return a window of a video as an mp4 FILE - H.264 and AAC, upright, with sound.
+
+    This is for editing, not for looking: the clip arrives as an embedded resource
+    (video/mp4), which a client can save to disk and hand to ffmpeg. To SEE what is
+    in a video use immich_get_video_frames; to read what is said, the transcript.
+
+    The rotation a phone stores as a flag is applied to the pixels, the same way
+    the frames tool applies it, so a vertical greeting comes back standing up.
+
+    The answer is capped at MCP_VIDEO_CLIP_MAX_MB (20 by default). Over the cap it
+    refuses and says how big the clip was and what height would fit; a shorter
+    window or a lower max_height is the way through.
+
+    Returns:
+        list: a TextContent describing the clip (window, size, dimensions, audio),
+        then an EmbeddedResource whose blob is the mp4. On failure, a single
+        TextContent explaining why.
+    """
+    import tempfile
+
+    try:
+        meta = await _get_json(f"/api/assets/{asset_id}")
+        if meta.get("type") != "VIDEO":
+            return [TextContent(type="text", text=(
+                f"{meta.get('originalFileName')} is an image, not a video. "
+                "This tool cuts video only."
+            ))]
+        probe = await _probe_video(asset_id)
+        duration = probe.get("duration_seconds")
+        lo = float(start_seconds) if start_seconds is not None else 0.0
+        hi = float(end_seconds) if end_seconds is not None else duration
+        if hi is None:
+            return [TextContent(type="text", text=(
+                "The duration of this video could not be read, so pass end_seconds."
+            ))]
+        if duration:
+            if lo >= duration:
+                return [TextContent(type="text", text=(
+                    f"start_seconds {lo:.2f} is past the end of this {duration:.2f}s video."
+                ))]
+            hi = min(hi, duration)
+        if hi <= lo:
+            return [TextContent(type="text", text=(
+                f"The window is empty: start {lo:.2f}s is not before end {hi:.2f}s."
+            ))]
+
+        n = int(max_height)
+        # The short edge is capped, after autorotate has stood the frame up. -2
+        # keeps the other edge even, which H.264 in yuv420p requires.
+        scale = (f"scale='if(lt(iw,ih),min(iw,{n}),-2)':'if(lt(iw,ih),-2,min(ih,{n}))'")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "clip.mp4")
+            cmd = [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-accurate_seek", "-ss", f"{lo:.3f}",
+                "-headers", _ff_headers(),
+                "-i", _video_url(asset_id, "original"),
+                "-t", f"{hi - lo:.3f}",
+                "-vf", scale,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-pix_fmt", "yuv420p",
+            ]
+            cmd += (["-c:a", "aac", "-b:a", "160k"] if audio and probe.get("has_audio")
+                    else ["-an"])
+            cmd += ["-movflags", "+faststart", "-y", path]
+            try:
+                code, _, err = await _run(cmd, timeout=600.0)
+            except FFmpegMissing:
+                return [TextContent(type="text", text=(
+                    "ffmpeg is not installed in this container. Rebuild the image - the "
+                    "Dockerfile installs it."
+                ))]
+            if code != 0 or not os.path.exists(path):
+                raise RuntimeError((err or b"").decode(errors="replace")[-300:]
+                                   or "ffmpeg made no clip")
+            size = os.path.getsize(path)
+            cap = VIDEO_CLIP_MAX_MB * 1024 * 1024
+            if size > cap:
+                fits = max(144, int(n * (cap / size) ** 0.5) // 2 * 2)
+                return [TextContent(type="text", text=(
+                    f"This window ({hi - lo:.1f}s) is {size / 1048576:.1f} MB at {n}p, over "
+                    f"the {VIDEO_CLIP_MAX_MB:.0f} MB cap for one answer. At max_height={fits} "
+                    f"it is about {VIDEO_CLIP_MAX_MB * 0.9:.0f} MB or less; or ask for a "
+                    "shorter window and join the pieces."
+                ))]
+            out_probe = await _run([
+                "ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path
+            ], timeout=60.0)
+            with open(path, "rb") as fh:
+                data = fh.read()
+
+        streams = json.loads(out_probe[1] or b"{}").get("streams") or []
+        v = next((s for s in streams if s.get("codec_type") == "video"), {})
+        has_sound = any(s.get("codec_type") == "audio" for s in streams)
+        name = os.path.splitext(meta.get("originalFileName") or asset_id)[0]
+        uri = f"immich://asset/{asset_id}/clip-{lo:.2f}-{hi:.2f}.mp4"
+        said = (f"{meta.get('originalFileName')}: {lo:.2f}s to {hi:.2f}s "
+                f"({hi - lo:.2f}s), {v.get('width')}x{v.get('height')}, "
+                f"{size / 1048576:.1f} MB, H.264"
+                + (", AAC sound" if has_sound else
+                   (", no sound (audio=false)" if not audio else ", no sound in the original"))
+                + ".")
+        if probe.get("rotation"):
+            said += f" Rotation metadata of {probe['rotation']} degrees was applied."
+        said += f" Suggested file name: {name}-{lo:.0f}-{hi:.0f}.mp4."
+        return [
+            TextContent(type="text", text=said),
+            EmbeddedResource(type="resource", resource=BlobResourceContents(
+                uri=uri, mimeType="video/mp4",
+                blob=base64.b64encode(data).decode("ascii"),
+            )),
+        ]
     except Exception as exc:  # noqa: BLE001
         return [TextContent(type="text", text=_error(exc))]
 
