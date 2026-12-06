@@ -1512,24 +1512,37 @@ async def _person_id(person: str) -> str:
 EXCLUDE_SCAN_PAGE = 250
 
 
+def _check_album_id(album: str) -> None:
+    if not _UUID_RE.match(album):
+        raise SearchRefused(
+            f"{album!r} is not an album id. Album ids come from immich_list_albums."
+        )
+
+
+def _no_such_album(album: str) -> SearchRefused:
+    return SearchRefused(
+        f"Immich has no album with id {album!r}. Album ids come from immich_list_albums."
+    )
+
+
+async def _album(album: str) -> Dict[str, Any]:
+    """The album, without its assets, or SearchRefused when there is no such album."""
+    _check_album_id(album)
+    try:
+        return await _get_json(f"/api/albums/{album}", params={"withoutAssets": "true"})
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (400, 404):
+            raise _no_such_album(album) from exc
+        raise
+
+
 async def _excluded_asset_ids(album_ids: List[str]) -> set:
     """Every asset id in the named albums, or SearchRefused for one that is not there."""
     for album in album_ids:
-        if not _UUID_RE.match(album):
-            raise SearchRefused(
-                f"{album!r} is not an album id. Album ids come from immich_list_albums."
-            )
+        _check_album_id(album)
     excluded: set = set()
     for album in album_ids:
-        try:
-            await _get_json(f"/api/albums/{album}", params={"withoutAssets": "true"})
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in (400, 404):
-                raise SearchRefused(
-                    f"Immich has no album with id {album!r}. Album ids come from "
-                    "immich_list_albums."
-                ) from exc
-            raise
+        await _album(album)
         page: Optional[int] = 1
         while page:
             data = await _post_json("/api/search/metadata", {
@@ -1566,6 +1579,35 @@ async def _search_excluding(path: str, body: Dict[str, Any], excluded: set,
         if not result.get("nextPage") or not items:
             return kept, None
         page, skip = page + 1, 0
+
+
+def _album_ids(given: Optional[List[str]]) -> List[str]:
+    """The album ids in `given`, stripped and each once, in order."""
+    return list(dict.fromkeys(a.strip() for a in given or [] if a and a.strip()))
+
+
+async def _search_page(path: str, body: Dict[str, Any], excluded: set,
+                       offset: int, limit: int) -> tuple:
+    """(assets, next_offset) for the page of `body` at offset/limit, leaving out
+    the asset ids in `excluded`. next_offset is None when there is no more."""
+    if excluded:
+        return await _search_excluding(path, body, excluded, offset, limit)
+    # Immich pages by page number. An offset on a page boundary is that page;
+    # any other offset reads from the start and drops what comes before it.
+    if offset % limit == 0:
+        sent, skip = {**body, "page": offset // limit + 1, "size": limit}, 0
+    elif offset + limit <= IMMICH_SEARCH_PAGE_MAX:
+        sent, skip = {**body, "page": 1, "size": offset + limit}, offset
+    else:
+        raise SearchRefused(
+            f"offset {offset} is not a multiple of limit {limit}, and past "
+            f"{IMMICH_SEARCH_PAGE_MAX} it has to be. Use the next_offset a previous "
+            "answer gave."
+        )
+    result = (await _post_json(path, sent)).get("assets") or {}
+    page = (result.get("items") or [])[skip:skip + limit]
+    has_more = bool(result.get("nextPage")) and len(page) == limit
+    return page, (offset + len(page) if has_more else None)
 
 
 @mcp.tool(
@@ -1672,37 +1714,13 @@ async def immich_search(
         if person and person.strip():
             body["personIds"] = [await _person_id(person.strip())]
 
-        left_out = [a.strip() for a in exclude_album_ids or [] if a and a.strip()]
-        if left_out:
-            excluded = await _excluded_asset_ids(list(dict.fromkeys(left_out)))
-            if not text:
-                body["order"] = "desc"
-            page, next_offset = await _search_excluding(
-                "/api/search/smart" if text else "/api/search/metadata",
-                body, excluded, offset, limit)
-        else:
-            # Immich pages by page number. An offset on a page boundary is that page;
-            # any other offset reads from the start and drops what comes before it.
-            if offset % limit == 0:
-                body["page"], body["size"], skip = offset // limit + 1, limit, 0
-            elif offset + limit <= IMMICH_SEARCH_PAGE_MAX:
-                body["page"], body["size"], skip = 1, offset + limit, offset
-            else:
-                raise SearchRefused(
-                    f"offset {offset} is not a multiple of limit {limit}, and past "
-                    f"{IMMICH_SEARCH_PAGE_MAX} it has to be. Use the next_offset a previous "
-                    "answer gave."
-                )
-
-            if text:
-                data = await _post_json("/api/search/smart", body)
-            else:
-                body["order"] = "desc"
-                data = await _post_json("/api/search/metadata", body)
-            result = data.get("assets") or {}
-            page = (result.get("items") or [])[skip:skip + limit]
-            has_more = bool(result.get("nextPage")) and len(page) == limit
-            next_offset = offset + len(page) if has_more else None
+        if not text:
+            body["order"] = "desc"
+        left_out = _album_ids(exclude_album_ids)
+        excluded = await _excluded_asset_ids(left_out) if left_out else set()
+        page, next_offset = await _search_page(
+            "/api/search/smart" if text else "/api/search/metadata",
+            body, excluded, offset, limit)
         answer: Dict[str, Any] = {
             "ranked_by": "query" if text else "newest",
             "count": len(page),
@@ -1735,6 +1753,8 @@ async def immich_search(
 # there when an album was pulled can find out what came in, and where it went.
 
 WHATS_NEW_DEFAULT_DAYS = 7
+WHATS_NEW_SAMPLES = 3
+NOT_IN_ANY_ALBUM = "none"
 
 
 async def _search_all(body: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1750,9 +1770,55 @@ async def _search_all(body: Dict[str, Any]) -> List[Dict[str, Any]]:
     return found
 
 
-def _taken_range(assets: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+def _new_summary(assets: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """count, the capture-date range and the newest uploads' ids for a group."""
     taken = sorted(a.get("fileCreatedAt") for a in assets if a.get("fileCreatedAt"))
-    return {"taken_from": taken[0] if taken else None, "taken_to": taken[-1] if taken else None}
+    newest = sorted(assets, key=lambda a: a.get("createdAt") or "", reverse=True)
+    return {"count": len(assets),
+            "taken_from": taken[0] if taken else None,
+            "taken_to": taken[-1] if taken else None,
+            "sample_asset_ids": [a.get("id") for a in newest[:WHATS_NEW_SAMPLES]]}
+
+
+async def _whats_new_summary(after: str, left_out: List[str]) -> Dict[str, Any]:
+    added = await _search_all({"createdAfter": after, "order": "desc"})
+    albums = await _get_json("/api/albums")
+    known = {a.get("id") for a in albums}
+    for album in left_out:
+        _check_album_id(album)
+        if album not in known:
+            raise _no_such_album(album)
+    gate = asyncio.Semaphore(8)
+
+    async def members(album: Dict[str, Any]) -> set:
+        if not album.get("assetCount") or not added:
+            return set()
+        async with gate:
+            found = await _search_all({"albumIds": [album.get("id")], "createdAfter": after})
+        return {a.get("id") for a in found}
+
+    held = dict(zip((a.get("id") for a in albums),
+                    await asyncio.gather(*(members(a) for a in albums))))
+    excluded = set().union(*(held[a] for a in left_out))
+    filed = set().union(*held.values())
+    kept = [a for a in added if a.get("id") not in excluded]
+
+    groups = []
+    for album in albums:
+        if album.get("id") in left_out:
+            continue
+        ids = held[album.get("id")]
+        assets = [a for a in kept if a.get("id") in ids]
+        if assets:
+            groups.append({"album_id": album.get("id"), "album_name": album.get("albumName"),
+                           **_new_summary(assets)})
+    groups.sort(key=lambda g: (-g["count"], g["album_name"] or ""))
+    return {
+        "since": after,
+        "total": len(kept),
+        "albums": groups,
+        "not_in_any_album": _new_summary([a for a in kept if a.get("id") not in filed]),
+    }
 
 
 @mcp.tool(
@@ -1767,38 +1833,48 @@ def _taken_range(assets: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
 )
 async def immich_whats_new(
     since: Annotated[Optional[str], Field(
-        description="ISO date or datetime. Assets UPLOADED to Immich after it are listed, "
+        description="ISO date or datetime. Assets UPLOADED to Immich after it are counted, "
                     "whenever they were taken. Defaults to 7 days ago."
     )] = None,
-    limit_per_album: Annotated[int, Field(
-        description="Max assets listed per album (1-200). The count is always the full one.",
-        ge=1, le=200,
-    )] = 50,
+    album_id: Annotated[Optional[str], Field(
+        description="Leave out for the summary. An album id from the summary lists that "
+                    "album's new assets, paged; 'none' lists the new assets in no album."
+    )] = None,
+    exclude_album_ids: Annotated[Optional[List[str]], Field(
+        description="Album ids whose assets are left out - of the summary and its counts, "
+                    "or of an album's pages."
+    )] = None,
+    limit: Annotated[int, Field(
+        description="With album_id: max assets to return (1-200).", ge=1, le=200)] = 50,
+    offset: Annotated[int, Field(
+        description="With album_id: assets to skip; pass back next_offset.", ge=0)] = 0,
 ) -> str:
     """What was added to the library since a moment, grouped by the album it went into.
 
     Call this first in a session that needs to know what changed - for example
     after someone pulled a Google Photos album into Immich. It answers by upload
     time, not by capture date: "13 photographs from 2013 were added to 'Masha 40 ·
-    from friends' yesterday" is one album group with count 13 and a taken range
-    in 2013.
+    from friends' yesterday" is one album with count 13 and a taken range in 2013.
 
-    Each asset has the shape immich_search returns, plus added_at (the upload
-    time) and the names of every album it is in. An asset in two albums appears
-    in both groups.
+    Without album_id the answer is a summary: per album a count, the capture-date
+    range and up to 3 sample asset ids (the newest uploads), largest album first,
+    and the same for what is in no album. An asset in two albums counts in both;
+    total counts it once. Then call again with album_id (or album_id="none") to
+    list that group's assets, paged like immich_search.
 
     Returns:
-        str: JSON with schema
+        str: JSON. Without album_id:
         {
           "since": str, "total": int,
-          "albums": [
-            {"album_id": str, "album_name": str, "count": int,
-             "taken_from": str|null, "taken_to": str|null,
-             "assets": [{...immich_search entry..., "added_at": str, "albums": [str]}]}
-          ],  (largest first)
-          "not_in_any_album": {"count": int, "taken_from", "taken_to", "assets": [...]}
+          "albums": [{"album_id": str, "album_name": str, "count": int,
+                      "taken_from": str|null, "taken_to": str|null,
+                      "sample_asset_ids": [str]}],
+          "not_in_any_album": {"count", "taken_from", "taken_to", "sample_asset_ids"}
         }
-        A plain sentence instead when since is not an ISO date.
+        With album_id: immich_search's answer plus "since", "album_id" (null for
+        "none") and "album_name", each asset carrying "added_at" (the upload time).
+        A plain sentence instead when since is not an ISO date or an album is not
+        there.
     """
     try:
         if since and since.strip():
@@ -1806,52 +1882,33 @@ async def immich_whats_new(
         else:
             after = (datetime.now(timezone.utc) - timedelta(days=WHATS_NEW_DEFAULT_DAYS)
                      ).isoformat().replace("+00:00", "Z")
-        added = await _search_all({"createdAfter": after, "withExif": True, "order": "desc"})
+        left_out = _album_ids(exclude_album_ids)
+        chosen = (album_id or "").strip()
+        if not chosen:
+            # Compact: the summary is sized to fit one tool result for a whole library.
+            return json.dumps(await _whats_new_summary(after, left_out),
+                              ensure_ascii=False, separators=(",", ":"))
 
-        albums = await _get_json("/api/albums")
-        gate = asyncio.Semaphore(8)
-
-        async def members(album: Dict[str, Any]) -> set:
-            if not album.get("assetCount") or not added:
-                return set()
-            async with gate:
-                found = await _search_all({"albumIds": [album.get("id")], "createdAfter": after})
-            return {a.get("id") for a in found}
-
-        held = await asyncio.gather(*(members(a) for a in albums))
-        names: Dict[str, List[str]] = {}
-        for album, ids in zip(albums, held):
-            for asset_id in ids:
-                names.setdefault(asset_id, []).append(album.get("albumName"))
-
-        def entry(asset: Dict[str, Any]) -> Dict[str, Any]:
-            return {**_summarise(asset), "added_at": asset.get("createdAt"),
-                    "albums": names.get(asset.get("id"), [])}
-
-        by_id = {a.get("id"): a for a in added}
-        groups = []
-        for album, ids in zip(albums, held):
-            assets = [by_id[i] for i in ids if i in by_id]
-            if not assets:
-                continue
-            assets.sort(key=lambda a: a.get("createdAt") or "", reverse=True)
-            groups.append({
-                "album_id": album.get("id"),
-                "album_name": album.get("albumName"),
-                "count": len(assets),
-                **_taken_range(assets),
-                "assets": [entry(a) for a in assets[:limit_per_album]],
-            })
-        groups.sort(key=lambda g: (-g["count"], g["album_name"] or ""))
-
-        loose = [a for a in added if a.get("id") not in names]
-        loose.sort(key=lambda a: a.get("createdAt") or "", reverse=True)
+        body: Dict[str, Any] = {"createdAfter": after, "withExif": True, "order": "desc"}
+        if chosen.lower() == NOT_IN_ANY_ALBUM:
+            album: Dict[str, Any] = {}
+            body["isNotInAlbum"] = True
+        else:
+            album = await _album(chosen)
+            body["albumIds"] = [chosen]
+        excluded = await _excluded_asset_ids(left_out) if left_out else set()
+        page, next_offset = await _search_page("/api/search/metadata", body, excluded,
+                                               offset, limit)
         return json.dumps({
             "since": after,
-            "total": len(added),
-            "albums": groups,
-            "not_in_any_album": {"count": len(loose), **_taken_range(loose),
-                                 "assets": [entry(a) for a in loose[:limit_per_album]]},
+            "album_id": album.get("id", chosen) if album else None,
+            "album_name": album.get("albumName"),
+            "ranked_by": "newest",
+            "count": len(page),
+            "offset": offset,
+            "has_more": next_offset is not None,
+            "next_offset": next_offset,
+            "assets": [{**_summarise(a), "added_at": a.get("createdAt")} for a in page],
         }, ensure_ascii=False, indent=1)
     except SearchRefused as exc:
         return str(exc)
