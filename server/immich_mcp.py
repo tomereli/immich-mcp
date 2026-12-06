@@ -16,6 +16,7 @@ client is a hosted assistant that only connects to remote URL-based MCP servers.
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -1441,6 +1442,383 @@ async def immich_list_recent_videos(
         return json.dumps({"count": len(videos), "videos": videos}, ensure_ascii=False, indent=1)
     except Exception as exc:  # noqa: BLE001
         return _error(exc)
+
+
+# --------------------------------------------------------------------------- music
+# The soundtrack for a trailer whose pictures come from Immich. The music is not
+# in Immich: it is a folder of audio files mounted read-only at MUSIC_DIR.
+#
+# The caller never names a file. music_search hands out a track_id - a hash of
+# the path relative to the root - and music_get_track accepts only an id that
+# the current scan of the root produced, so no string a caller sends is ever
+# joined onto a path. A file is indexed and served only if its real path, with
+# every link followed, is inside the root's real path. ffmpeg writes its cuts to
+# a temporary directory; nothing writes under the root.
+
+MUSIC_EXTENSIONS = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".flac": "audio/flac",
+                    ".ogg": "audio/ogg", ".opus": "audio/ogg", ".wav": "audio/wav"}
+MUSIC_FORMATS = {"mp3": "audio/mpeg", "wav": "audio/wav"}
+MAX_MP3_KBPS = 320
+_TRACK_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_LEADING_NUMBER_RE = re.compile(r"^\s*(\d{1,3})(?:\s*[-._)]\s*|\s+)(.+)$")
+
+# (root, relative path) -> (mtime_ns, size, entry). A file is probed again only
+# when it changes, so a search after the first costs one walk of the tree.
+_music_cache: Dict[tuple, tuple] = {}
+
+
+class MusicUnavailable(Exception):
+    """MUSIC_DIR is not a folder this server can read."""
+
+
+def _music_root() -> str:
+    configured = os.environ.get("MUSIC_DIR", "").strip()
+    root = configured or "/music"
+    if not os.path.isdir(root):
+        where = (f"MUSIC_DIR is {root}" if configured
+                 else "MUSIC_DIR is not set, and the default /music")
+        raise MusicUnavailable(
+            f"No music folder: {where} is not a folder in this container. Mount the "
+            "Music folder read-only (a volume such as <Music folder>:/music:ro) and "
+            "set MUSIC_DIR to where it is mounted.")
+    return os.path.realpath(root)
+
+
+def _music_track_id(rel: str) -> str:
+    return hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16]
+
+
+def _inside(real_root: str, path: str) -> bool:
+    real = os.path.realpath(path)
+    try:
+        return os.path.commonpath([real_root, real]) == real_root
+    except ValueError:  # a different drive on Windows
+        return False
+
+
+def _music_files(real_root: str) -> List[str]:
+    """Every audio file under the root whose real path is under the root, as a
+    POSIX path relative to it. Links that leave the root are dropped here."""
+    found: List[str] = []
+    for dirpath, dirs, files in os.walk(real_root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if _inside(real_root, os.path.join(dirpath, d)))
+        for name in sorted(files):
+            if os.path.splitext(name)[1].lower() not in MUSIC_EXTENSIONS:
+                continue
+            path = os.path.join(dirpath, name)
+            if _inside(real_root, path) and os.path.isfile(path):
+                found.append(os.path.relpath(path, real_root).replace(os.sep, "/"))
+    return found
+
+
+def _int_prefix(value: Any) -> Optional[int]:
+    m = re.match(r"\s*(\d+)", str(value or ""))
+    return int(m.group(1)) if m else None
+
+
+async def _probe_music(real_root: str, rel: str) -> Dict[str, Any]:
+    path = os.path.join(real_root, *rel.split("/"))
+    code, out, _ = await _run(["ffprobe", "-v", "quiet", "-print_format", "json",
+                               "-show_format", "-show_streams", path], timeout=60.0)
+    data = json.loads(out or b"{}") if code == 0 else {}
+    fmt = data.get("format") or {}
+    tags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
+    audio = next((s for s in data.get("streams") or [] if s.get("codec_type") == "audio"), {})
+
+    parts = rel.split("/")
+    stem = os.path.splitext(parts[-1])[0]
+    m = _LEADING_NUMBER_RE.match(stem)
+    file_no, file_title = (int(m.group(1)), m.group(2).strip()) if m else (None, stem)
+    album_dir = parts[-2] if len(parts) >= 2 else None
+    artist_dir = parts[-3] if len(parts) >= 3 else None
+
+    try:
+        duration = round(float(fmt.get("duration")), 2)
+    except (TypeError, ValueError):
+        duration = None
+    bit_rate = audio.get("bit_rate") or fmt.get("bit_rate")
+    try:
+        kbps = int(round(int(bit_rate) / 1000))
+    except (TypeError, ValueError):
+        kbps = None
+    return {
+        "track_id": _music_track_id(rel),
+        "title": (tags.get("title") or "").strip() or file_title,
+        "artist": ((tags.get("artist") or tags.get("album_artist") or "").strip()
+                   or artist_dir),
+        "album": (tags.get("album") or "").strip() or album_dir,
+        "track_no": _int_prefix(tags.get("track")) or file_no,
+        "year": _int_prefix(tags.get("date") or tags.get("year")),
+        "duration_seconds": duration,
+        "bitrate_kbps": kbps,
+        "_rel": rel,
+        "_codec": audio.get("codec_name"),
+    }
+
+
+async def _music_index() -> tuple:
+    """(real root, [entry]) for every track under MUSIC_DIR, in library order."""
+    real_root = _music_root()
+    rels = await asyncio.to_thread(_music_files, real_root)
+    gate = asyncio.Semaphore(8)
+
+    async def entry(rel: str) -> Dict[str, Any]:
+        st = os.stat(os.path.join(real_root, *rel.split("/")))
+        key = (real_root, rel)
+        held = _music_cache.get(key)
+        if held and held[0] == st.st_mtime_ns and held[1] == st.st_size:
+            return held[2]
+        async with gate:
+            found = await _probe_music(real_root, rel)
+        _music_cache[key] = (st.st_mtime_ns, st.st_size, found)
+        return found
+
+    tracks = list(await asyncio.gather(*(entry(r) for r in rels)))
+    tracks.sort(key=lambda t: ((t["artist"] or "").lower(), (t["album"] or "").lower(),
+                               t["track_no"] if t["track_no"] is not None else 10 ** 6,
+                               (t["title"] or "").lower()))
+    return real_root, tracks
+
+
+def _public(track: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in track.items() if not k.startswith("_")}
+
+
+def _mmss(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "?"
+    m, s = divmod(float(seconds), 60)
+    return f"{int(m)}:{s:05.2f}"
+
+
+def _safe_name(value: str) -> str:
+    return re.sub(r"[^\w\- ]+", "", value, flags=re.UNICODE).strip().replace(" ", "-") or "track"
+
+
+@mcp.tool(
+    name="music_search",
+    annotations={
+        "title": "Search the Music folder",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def music_search(
+    query: Annotated[str, Field(
+        description="Words from a title, artist, album or folder name; every word must "
+                    "match, in any case. Empty lists the albums instead.")] = "",
+    limit: Annotated[int, Field(description="Most tracks to return (1-200).", ge=1, le=200)] = 20,
+) -> str:
+    """Find music for a soundtrack in the PC's Music folder (not in Immich).
+
+    Tags are read from the files (ID3 and the like); a file without them is
+    named from its file name and folders - artist/album/NN - title.mp3. Each
+    track's track_id feeds music_get_track.
+
+    Returns:
+        str: JSON {"count", "tracks": [{"track_id", "title", "artist", "album",
+        "track_no", "year", "duration_seconds", "bitrate_kbps"}]}, or with an
+        empty query {"count", "albums": [{"album", "artist", "year", "tracks"}]}.
+    """
+    try:
+        _, tracks = await _music_index()
+        words = (query or "").lower().split()
+        if not words:
+            albums: Dict[tuple, Dict[str, Any]] = {}
+            for t in tracks:
+                key = (t["album"], t["artist"])
+                held = albums.setdefault(key, {"album": t["album"], "artist": t["artist"],
+                                               "year": t["year"], "tracks": 0})
+                held["tracks"] += 1
+                if held["year"] is None:
+                    held["year"] = t["year"]
+            listed = list(albums.values())
+            return json.dumps({"count": len(listed), "albums": listed},
+                              ensure_ascii=False, indent=1)
+        hits = []
+        for t in tracks:
+            hay = " ".join(str(t[k] or "") for k in ("title", "artist", "album", "_rel")).lower()
+            if all(w in hay for w in words):
+                hits.append(_public(t))
+        hits = hits[:limit]
+        return json.dumps({"count": len(hits), "tracks": hits}, ensure_ascii=False, indent=1)
+    except MusicUnavailable as exc:
+        return str(exc)
+    except FFmpegMissing:
+        return "ffprobe is not installed in this container; rebuild the image."
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@mcp.tool(
+    name="music_get_track",
+    annotations={
+        "title": "Get a track, or a cut of it, from the Music folder as a file",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def music_get_track(
+    track_id: Annotated[str, Field(description="A track_id from music_search.")],
+    start_seconds: Annotated[Optional[float], Field(
+        description="Where the cut starts. Omit, with end_seconds and the fades, for the "
+                    "original file untouched.", ge=0)] = None,
+    end_seconds: Annotated[Optional[float], Field(
+        description="Where the cut ends. Omit for the end of the track.", ge=0)] = None,
+    fade_in_seconds: Annotated[float, Field(description="Fade in from silence.", ge=0)] = 0,
+    fade_out_seconds: Annotated[float, Field(description="Fade out to silence.", ge=0)] = 0,
+    format: Annotated[str, Field(description="mp3 or wav, for a cut.")] = "mp3",
+) -> list:
+    """Return a track as an audio FILE, whole or a window of it with fades.
+
+    For editing: the audio arrives as an embedded resource a client saves to disk,
+    the same way immich_get_video_clip delivers video. With no window and no fade
+    it is the original file byte for byte. A cut is mp3 at the source's bitrate
+    (at most 320k), or wav.
+
+    The file is capped at MCP_VIDEO_CLIP_MAX_MB, as video clips are; a whole track
+    over it is refused with its size, and a window is the way through.
+
+    Returns:
+        list: a TextContent line (title, artist, window, duration, size, codec,
+        suggested file name), then an EmbeddedResource with the audio. On
+        failure, a single TextContent saying why.
+    """
+    import tempfile
+
+    def say(text: str) -> list:
+        return [TextContent(type="text", text=text)]
+
+    try:
+        fmt = (format or "mp3").strip().lower()
+        if fmt not in MUSIC_FORMATS:
+            return say(f"format must be mp3 or wav, not {format!r}.")
+        if not _TRACK_ID_RE.match(track_id or ""):
+            _music_root()  # a missing folder is the more useful thing to say
+            return say("That is not a track_id. Take one from music_search; a file path "
+                       "is never accepted.")
+        real_root, tracks = await _music_index()
+        track = next((t for t in tracks if t["track_id"] == track_id), None)
+        if track is None:
+            return say(f"No track has the track_id {track_id} in the Music folder now. "
+                       "Search again with music_search.")
+        path = os.path.join(real_root, *track["_rel"].split("/"))
+        if not _inside(real_root, path):
+            return say("That track_id points outside the Music folder and is refused.")
+
+        title = track["title"] or "track"
+        artist = track["artist"] or "unknown artist"
+        duration = track["duration_seconds"]
+        source_ext = os.path.splitext(path)[1].lower()
+        cap = VIDEO_CLIP_MAX_MB * 1024 * 1024
+        base_name = _safe_name(f"{artist} - {title}")
+        uri_base = f"music://track/{track_id}"
+
+        cutting = (start_seconds is not None or end_seconds is not None
+                   or fade_in_seconds or fade_out_seconds
+                   or MUSIC_EXTENSIONS.get(source_ext) != MUSIC_FORMATS[fmt])
+        if not cutting:
+            size = os.path.getsize(path)
+            if size > cap:
+                fits = int((duration or 0) * cap / size * 0.9)
+                return say(
+                    f"{title} by {artist} is {size / 1048576:.1f} MB, over the "
+                    f"{VIDEO_CLIP_MAX_MB:g} MB cap for one answer. Ask for a window: "
+                    f"start_seconds=0, end_seconds={max(fits, 1)} should fit, and the "
+                    "pieces can be joined.")
+            with open(path, "rb") as fh:
+                data = fh.read()
+            codec = (track["_codec"] or source_ext.lstrip(".")).upper()
+            name = f"{base_name}{source_ext}"
+            said = (f"{title} by {artist}: the whole track, {_mmss(duration)}, "
+                    f"{size / 1048576:.1f} MB, {codec}"
+                    + (f" {track['bitrate_kbps']} kbps" if track["bitrate_kbps"] else "")
+                    + f", the original file. Suggested file name: {name}.")
+            return [TextContent(type="text", text=said),
+                    EmbeddedResource(type="resource", resource=BlobResourceContents(
+                        uri=f"{uri_base}/{name}", mimeType=MUSIC_EXTENSIONS[source_ext],
+                        blob=base64.b64encode(data).decode("ascii")))]
+
+        lo = float(start_seconds) if start_seconds is not None else 0.0
+        hi = float(end_seconds) if end_seconds is not None else duration
+        if hi is None:
+            return say("The length of this track could not be read, so pass end_seconds.")
+        if duration:
+            if lo >= duration:
+                return say(f"start_seconds {lo:.2f} is past the end of this "
+                           f"{duration:.2f}s track.")
+            hi = min(hi, duration)
+        if hi <= lo:
+            return say(f"The window is empty: start {lo:.2f}s is not before end {hi:.2f}s.")
+        span = hi - lo
+        fin, fout = float(fade_in_seconds or 0), float(fade_out_seconds or 0)
+        if fin + fout > span:
+            return say(f"The fades ({fin:g}s in, {fout:g}s out) are longer than the "
+                       f"{span:.2f}s window.")
+
+        filters = []
+        if fin:
+            filters.append(f"afade=t=in:st=0:d={fin:.3f}")
+        if fout:
+            filters.append(f"afade=t=out:st={span - fout:.3f}:d={fout:.3f}")
+        if fmt == "mp3":
+            kbps = min(track["bitrate_kbps"] or MAX_MP3_KBPS, MAX_MP3_KBPS)
+            codec_args = ["-c:a", "libmp3lame", "-b:a", f"{kbps}k"]
+            codec_said = f"MP3 {kbps} kbps"
+        else:
+            codec_args = ["-c:a", "pcm_s16le"]
+            codec_said = "WAV 16-bit PCM"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, f"cut.{fmt}")
+            cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                   "-ss", f"{lo:.3f}", "-i", path, "-t", f"{span:.3f}",
+                   "-map", "0:a:0", "-vn"]
+            if filters:
+                cmd += ["-af", ",".join(filters)]
+            cmd += codec_args + ["-y", out_path]
+            try:
+                code, _, err = await _run(cmd, timeout=300.0)
+            except asyncio.TimeoutError:
+                return say(f"Cutting {span:.0f}s took longer than five minutes and was "
+                           "stopped. Ask for a shorter window.")
+            if code != 0 or not os.path.exists(out_path):
+                raise RuntimeError((err or b"").decode(errors="replace")[-300:]
+                                   or "ffmpeg made no cut")
+            size = os.path.getsize(out_path)
+            if size > cap:
+                fits = int(span * cap / size * 0.9)
+                return say(
+                    f"This window ({span:.1f}s) is {size / 1048576:.1f} MB as {fmt}, over the "
+                    f"{VIDEO_CLIP_MAX_MB:g} MB cap. Ask for about {max(fits, 1)}s at a time"
+                    + (", or mp3 instead of wav." if fmt == "wav" else "."))
+            with open(out_path, "rb") as fh:
+                data = fh.read()
+
+        name = f"{base_name}-{lo:.0f}-{hi:.0f}.{fmt}"
+        fades = []
+        if fin:
+            fades.append(f"{fin:g}s fade in")
+        if fout:
+            fades.append(f"{fout:g}s fade out")
+        said = (f"{title} by {artist}: {_mmss(lo)} to {_mmss(hi)} ({span:.2f}s) of "
+                f"{_mmss(duration)}, {size / 1048576:.1f} MB, {codec_said}"
+                + (f", {' and '.join(fades)}" if fades else "")
+                + f". Suggested file name: {name}.")
+        return [TextContent(type="text", text=said),
+                EmbeddedResource(type="resource", resource=BlobResourceContents(
+                    uri=f"{uri_base}/{name}", mimeType=MUSIC_FORMATS[fmt],
+                    blob=base64.b64encode(data).decode("ascii")))]
+    except MusicUnavailable as exc:
+        return say(str(exc))
+    except FFmpegMissing:
+        return say("ffmpeg is not installed in this container; rebuild the image.")
+    except Exception as exc:  # noqa: BLE001
+        return say(_error(exc))
 
 
 # --------------------------------------------------------------------------- writes

@@ -24,6 +24,8 @@ you: "has the hoya put out new growth since June?"
 | `immich_get_video_frames` | still frames from a video at chosen timestamps, as images | read |
 | `immich_get_video_transcript` | what is said in a video, one timestamped line per stretch of speech, transcribed on this machine | read |
 | `immich_list_recent_videos` | the newest videos in the library, filed or not - "the one I just uploaded" | read |
+| `music_search` | tracks in the Music folder by title, artist, album or path; with no query, the albums | read |
+| `music_get_track` | a track as an audio file - the original byte for byte, or a window with fades as mp3 or wav | read |
 | `immich_upload_image` | add an image and file it under an album **by name**, created if absent | full |
 | `immich_create_album` | create an empty album | full |
 | `immich_add_to_album` | add existing assets to an album | full |
@@ -121,6 +123,19 @@ immich_get_video_frames(asset_id, timestamps=[102, 103, 104])
 ```
 
 It runs on this machine with faster-whisper and ivrit.ai's Hebrew Whisper (large-v3 turbo, CTranslate2), which handles English too: nothing leaves the house and nothing is billed. The model, about 1.6 GB, is downloaded once into `TRANSCRIBE_CACHE_DIR` (a volume, so a rebuild keeps it), loaded when a video is asked about and let go after `TRANSCRIBE_IDLE_SECONDS` (600). `TRANSCRIBE_DEVICE=cuda` uses a graphics card given to the container and falls back to the processor if it cannot be had. One call covers at most 20 minutes of audio (`MAX_TRANSCRIBE_SECONDS`); a longer video is read in windows. A result is kept in memory, so a second question about the same clip is free.
+
+## The soundtrack
+
+The music for a trailer comes through the same server, from a folder of audio files mounted read-only at `MUSIC_DIR` (`/music` by default) - not from Immich.
+
+```
+music_search("")                                    -> the albums
+music_search("hedwig")                              -> tracks, each with a track_id
+music_get_track(track_id)                           -> the original file, byte for byte
+music_get_track(track_id, start_seconds=30, end_seconds=60, fade_in_seconds=1, fade_out_seconds=2)
+```
+
+Tags (title, artist, album, track, year) are read by `ffprobe`; a file without them is named from `artist/album/NN - title.mp3`. A `track_id` is a hash of the file's path under the root, stable across calls; a path is never accepted in its place, and a file whose real path - every link followed - leaves the root is neither listed nor served. A cut is mp3 at the source's bitrate (at most 320k) or `format="wav"`, made in a temporary directory: nothing writes under the root. The answer is capped at `MCP_VIDEO_CLIP_MAX_MB`, like a video clip; a whole track over it is refused with its size and a window that should fit.
 
 ## Install
 
