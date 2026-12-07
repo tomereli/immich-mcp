@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -1185,9 +1186,11 @@ async def immich_get_video_clip(
 # ON THIS MACHINE. faster-whisper with ivrit.ai's Hebrew Whisper (large-v3
 # turbo, CTranslate2) - the same model plants-hub and health-mcp use for voice
 # messages. Nothing leaves the house and nothing is billed. The model is
-# downloaded once into TRANSCRIBE_CACHE_DIR (a volume, so a rebuild keeps it),
-# LOADED WHEN A VIDEO IS ASKED ABOUT and let go after TRANSCRIBE_IDLE_SECONDS:
-# held, it is ~2 GB of a machine whose memory is tight.
+# downloaded once into TRANSCRIBE_CACHE_DIR (a volume, so a rebuild keeps it)
+# and LOADED IN A CHILD PROCESS FOR EACH TRANSCRIPT (whisper_worker.py), which
+# exits when the job ends: the model is ~2 GB, and CTranslate2 and NumPy never
+# hand their buffers back to a process that lives on. Loading it costs a few
+# seconds per call; that is the price of the server staying its own size.
 
 TRANSCRIBE_MODEL = os.environ.get(
     "TRANSCRIBE_MODEL", "ivrit-ai/whisper-large-v3-turbo-ct2").strip()
@@ -1195,10 +1198,6 @@ TRANSCRIBE_DEVICE = os.environ.get("TRANSCRIBE_DEVICE", "").strip() or "cpu"
 TRANSCRIBE_COMPUTE = (os.environ.get("TRANSCRIBE_COMPUTE", "").strip()
                       or ("float16" if TRANSCRIBE_DEVICE == "cuda" else "int8"))
 TRANSCRIBE_CACHE_DIR = os.environ.get("TRANSCRIBE_CACHE_DIR", "/models").strip() or None
-try:
-    TRANSCRIBE_IDLE_SECONDS = max(0, int(os.environ.get("TRANSCRIBE_IDLE_SECONDS", "600")))
-except ValueError:
-    TRANSCRIBE_IDLE_SECONDS = 600
 # One call transcribes at most this much audio. On the processor the turbo model
 # runs at a few times real time, so twenty minutes is a few minutes' wait; a
 # longer video is read in windows with start_seconds/end_seconds.
@@ -1217,14 +1216,13 @@ except ValueError:
     TRANSCRIBE_BUDGET_SECONDS = 200.0
 TRANSCRIBE_BUSY = ("One transcript at a time, and another one is being made right now. "
                    "Try again in a minute.")
+WHISPER_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "whisper_worker.py")
 
-_whisper = None
-# Held from the moment a call claims Whisper until its worker thread has
-# actually stopped - not until the call returns - so a call that was cancelled
-# keeps the next one out for the one segment it takes the thread to notice.
-# Taken without waiting: a second call is refused, never queued.
+# Held from the moment a call claims Whisper until its child process has
+# exited - not until the call returns - so a cancelled call keeps the next one
+# out until its memory is back. Taken without waiting: a second call is
+# refused, never queued.
 _whisper_busy = threading.Lock()
-_whisper_idle: Optional[asyncio.TimerHandle] = None
 # (asset_id, start, end, language) -> transcript. A video does not change, so a
 # second question about the same clip costs nothing.
 _transcripts: Dict[Any, Dict[str, Any]] = {}
@@ -1232,43 +1230,6 @@ _transcripts: Dict[Any, Dict[str, Any]] = {}
 
 class WhisperMissing(Exception):
     """faster-whisper is not installed - the image was built without it."""
-
-
-def _load_whisper():
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError as exc:
-        raise WhisperMissing(str(exc)) from exc
-    try:
-        return WhisperModel(TRANSCRIBE_MODEL, device=TRANSCRIBE_DEVICE,
-                            compute_type=TRANSCRIBE_COMPUTE,
-                            cpu_threads=TRANSCRIBE_THREADS,
-                            download_root=TRANSCRIBE_CACHE_DIR)
-    except Exception:  # noqa: BLE001 - a card that cannot be had falls back to the processor
-        if TRANSCRIBE_DEVICE == "cpu":
-            raise
-        log.warning("transcription on %s failed; falling back to the processor", TRANSCRIBE_DEVICE)
-        return WhisperModel(TRANSCRIBE_MODEL, device="cpu", compute_type="int8",
-                            cpu_threads=TRANSCRIBE_THREADS,
-                            download_root=TRANSCRIBE_CACHE_DIR)
-
-
-def _let_go_of_whisper() -> None:
-    global _whisper, _whisper_idle
-    _whisper = None
-    _whisper_idle = None
-    import gc
-    gc.collect()
-
-
-def _hold_whisper_for_a_while() -> None:
-    global _whisper_idle
-    if _whisper_idle is not None:
-        _whisper_idle.cancel()
-        _whisper_idle = None
-    if TRANSCRIBE_IDLE_SECONDS:
-        _whisper_idle = asyncio.get_running_loop().call_later(
-            TRANSCRIBE_IDLE_SECONDS, _let_go_of_whisper)
 
 
 async def _extract_audio(asset_id: str, start: Optional[float], end: Optional[float]) -> bytes:
@@ -1286,96 +1247,84 @@ async def _extract_audio(asset_id: str, start: Optional[float], end: Optional[fl
     return out or b""
 
 
-def _transcribe_pcm(model, pcm: bytes, language: Optional[str],
-                    stop: Optional[threading.Event] = None,
-                    deadline: Optional[float] = None) -> Dict[str, Any]:
-    """The segments Whisper hears, decoded one at a time. Between two segments
-    it looks at `stop` and the monotonic `deadline`: either one ends the work
-    there, and "stopped" says which ("cancelled" or "deadline") while
-    "reached" says how many seconds into the audio it got."""
-    import numpy as np
+async def _whisper_in_a_child(pcm: bytes, language: Optional[str],
+                              deadline: float) -> Dict[str, Any]:
+    """The segments Whisper hears in `pcm`, from a whisper_worker.py process
+    that is gone by the time this returns or raises.
 
-    audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    segments, info = model.transcribe(
-        audio, language=language, beam_size=5, vad_filter=True,
-        condition_on_previous_text=False,
-    )
+    The child reports each segment as it is decoded. When the monotonic
+    `deadline` passes, or the call is cancelled, the child is killed where it
+    stands: on the deadline "stopped" is "deadline" and the segments so far
+    are the answer; a cancellation goes on up. "reached" is how many seconds
+    into the audio it got."""
+    settings = {"model": TRANSCRIBE_MODEL, "device": TRANSCRIBE_DEVICE,
+                "compute_type": TRANSCRIBE_COMPUTE, "cpu_threads": TRANSCRIBE_THREADS,
+                "download_root": TRANSCRIBE_CACHE_DIR, "language": language}
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, WHISPER_WORKER,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+    info: Dict[str, Any] = {}
     done: List[Dict[str, Any]] = []
     reached = 0.0
     stopped: Optional[str] = None
-    pending = iter(segments)          # each next() is where the decoding happens
-    while True:
-        if stop is not None and stop.is_set():
-            stopped = "cancelled"
-            break
-        if deadline is not None and time.monotonic() >= deadline:
-            stopped = "deadline"
-            break
-        try:
-            s = next(pending)
-        except StopIteration:
-            break
-        reached = max(reached, float(s.end))
-        text = (s.text or "").strip()
-        if text:
-            done.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2),
-                         "text": text})
-    close = getattr(pending, "close", None)
-    if stopped and close:
-        close()
-    return {
-        "language": getattr(info, "language", language),
-        "language_probability": round(float(getattr(info, "language_probability", 0) or 0), 2),
-        "segments": done,
-        "stopped": stopped,
-        "reached": round(reached, 2),
-    }
-
-
-def _whisper_job(pcm: bytes, language: Optional[str], stop: threading.Event,
-                 deadline: float) -> Dict[str, Any]:
-    """Load the model if it is not held, transcribe, and let go of _whisper_busy
-    when this thread is really done - whatever happened to the call."""
-    global _whisper
     try:
-        model = _whisper
-        if model is None:
-            model = _whisper = _load_whisper()
-        return _transcribe_pcm(model, pcm, language, stop, deadline)
+        proc.stdin.write(json.dumps(settings).encode() + b"\n")
+        proc.stdin.write(pcm)
+        await proc.stdin.drain()
+        proc.stdin.close()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                stopped = "deadline"
+                break
+            try:
+                line = await asyncio.wait_for(proc.stdout.readline(), timeout=left)
+            except asyncio.TimeoutError:
+                stopped = "deadline"
+                break
+            if not line:
+                raise RuntimeError("the transcription process ended without an answer "
+                                   f"(exit {await proc.wait()})")
+            said = json.loads(line)
+            if "segment" in said:
+                s = said["segment"]
+                reached = max(reached, float(s["end"]))
+                if s["text"]:
+                    done.append(s)
+            elif "info" in said:
+                info = said["info"]
+            elif "done" in said:
+                break
+            elif "missing" in said:
+                raise WhisperMissing(said["missing"])
+            else:
+                raise RuntimeError(said.get("error") or "the transcription process failed")
     finally:
-        _whisper_busy.release()
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await proc.wait()
+    result: Dict[str, Any] = {"language": info.get("language", language), "segments": done,
+                              "stopped": stopped, "reached": round(reached, 2)}
+    if "language_probability" in info:
+        result["language_probability"] = info["language_probability"]
+    return result
 
 
 async def _transcribe_window(asset_id: str, lo: float, end: Optional[float],
                              language: Optional[str], deadline: float) -> Optional[Dict[str, Any]]:
-    """One window's transcript, or None when Whisper is already busy.
-
-    The work runs in a thread, which Python cannot interrupt; it stops itself
-    at the next segment once the call is cancelled (the client went away, or
-    the request was cancelled) or the deadline passes."""
+    """One window's transcript, or None when Whisper is already busy."""
     if not _whisper_busy.acquire(blocking=False):
         return None
-    handed = False
     try:
         pcm = await _extract_audio(asset_id, lo or None, end)
         if len(pcm) < 16000 * 2 // 2:            # under half a second of sound
             return {"empty": True}
-        global _whisper_idle
-        if _whisper_idle is not None:            # not let go of while it is in use
-            _whisper_idle.cancel()
-            _whisper_idle = None
-        stop = threading.Event()
-        work = asyncio.get_running_loop().run_in_executor(
-            None, _whisper_job, pcm, language, stop, deadline)
-        handed = True                            # from here the thread releases _whisper_busy
-        try:
-            return await work
-        finally:
-            stop.set()
-            _hold_whisper_for_a_while()
+        return await _whisper_in_a_child(pcm, language, deadline)
     finally:
-        if not handed:
-            _whisper_busy.release()
+        _whisper_busy.release()
 
 
 def _clock(seconds: float) -> str:
@@ -1416,9 +1365,9 @@ async def immich_get_video_transcript(
     timestamps=[101, 102, 103].
 
     Runs on Tomer's machine with ivrit.ai's Hebrew Whisper (it also handles
-    English), so nothing leaves the house. The first call after a quiet spell
-    loads the model, which takes a little longer. A result is kept, so asking
-    about the same clip again is instant.
+    English), so nothing leaves the house. Every call loads the model afresh,
+    which takes a few seconds. A result is kept, so asking about the same clip
+    again is instant.
 
     One call covers at most 20 minutes of audio; for a longer video pass
     start_seconds/end_seconds and read it in windows. A call answers within
