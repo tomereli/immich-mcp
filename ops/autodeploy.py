@@ -18,7 +18,9 @@ image and published port, from the labels compose put on it. The image is
 built from this checkout's server/ with BUILD_SHA set, under the name that
 service runs, and the service is recreated with `up -d --no-deps --no-build
 <service>`: one container, never immich-server, its database or anything
-else in a project. Nothing is ever taken `down`.
+else in a project. Nothing is ever taken `down`. Every `up` adds an override,
+ops/compose-limits.yml, that holds the service to LIMITS (4 cores, 4 GB, no
+swap), whatever the compose file it came from says.
 
 **The suite ran on GitHub's hosted runner** (this repository is public, so
 nobody's pull request runs on the PC). This reads the `suite` check on the
@@ -60,7 +62,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deploy_lock  # noqa: E402
@@ -71,6 +73,11 @@ CONTAINER = os.environ.get("IMMICH_MCP_CONTAINER", "immich_mcp_live")
 # Two deploys at once would tag each other's way back: a live holder is exit 3.
 DEPLOY_LOCK = Path(os.environ.get("IMMICH_MCP_DEPLOY_LOCK", str(REPO_ROOT / "ops" / "deploy.lock")))
 CHECKS_DIR = ".rollback-checks"
+# The box the container runs in. Without it a runaway transcription takes the
+# whole WSL VM, which then swaps onto C:. Swap equal to memory: no swap at all,
+# so a runaway is killed inside the container.
+LIMITS = {"cpus": "4", "mem_limit": "4g", "memswap_limit": "4g"}
+LIMITS_FILE = REPO_ROOT / "ops" / "compose-limits.yml"
 
 BUILD_TIMEOUT = 1800.0
 VERIFY_TIMEOUT = 600.0
@@ -151,10 +158,25 @@ def service_of(container: str = CONTAINER) -> dict:
             "image_id": info.get("Image") or "", "url": "http://127.0.0.1:%s" % port}
 
 
+def write_limits(service: str, path: Path | None = None) -> Path:
+    """The compose override that boxes the service in: LIMITS, under its name."""
+    path = path or LIMITS_FILE
+    lines = ["# Written by ops/autodeploy.py on every deploy; edit LIMITS there.",
+             "services:", "  %s:" % json.dumps(service)]
+    lines += ["    %s: %s" % (k, json.dumps(v)) for k, v in LIMITS.items()]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def compose_up(svc: dict) -> subprocess.CompletedProcess:
-    """Recreate the one service from the image already tagged for it."""
+    """Recreate the one service from the image already tagged for it, under
+    LIMITS. Compose records the override among the container's config files,
+    so it is dropped from what the labels say and written afresh."""
     args = ["docker", "compose", "-p", svc["project"], "--project-directory", svc["workdir"]]
-    for f in svc["files"]:
+    # Windows paths in the labels, whatever this runs on: split on \ and / both
+    files = [f for f in svc["files"] if PureWindowsPath(f).name != LIMITS_FILE.name]
+    files.append(str(write_limits(svc["service"])))
+    for f in files:
         args += ["-f", f]
     args += ["up", "-d", "--no-deps", "--no-build", "--force-recreate", svc["service"]]
     return _run(args, cwd=svc["workdir"], timeout=BUILD_TIMEOUT)

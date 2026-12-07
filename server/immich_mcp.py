@@ -24,6 +24,8 @@ import math
 import os
 import re
 import tempfile
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -1201,9 +1203,27 @@ except ValueError:
 # runs at a few times real time, so twenty minutes is a few minutes' wait; a
 # longer video is read in windows with start_seconds/end_seconds.
 MAX_TRANSCRIBE_SECONDS = float(os.environ.get("MAX_TRANSCRIBE_SECONDS", "1200"))
+# Cores the model may use. CTranslate2 takes every core it can see unless told,
+# and Immich's own transcoding and ML share this machine.
+try:
+    TRANSCRIBE_THREADS = max(1, int(os.environ.get("TRANSCRIBE_THREADS", "4")))
+except ValueError:
+    TRANSCRIBE_THREADS = 4
+# Wall-clock budget of one call, counted from its arrival. The client gives up
+# at 230 s; at this point the call answers with what it has and where to go on.
+try:
+    TRANSCRIBE_BUDGET_SECONDS = max(1.0, float(os.environ.get("TRANSCRIBE_BUDGET_SECONDS", "200")))
+except ValueError:
+    TRANSCRIBE_BUDGET_SECONDS = 200.0
+TRANSCRIBE_BUSY = ("One transcript at a time, and another one is being made right now. "
+                   "Try again in a minute.")
 
 _whisper = None
-_whisper_lock = asyncio.Lock()
+# Held from the moment a call claims Whisper until its worker thread has
+# actually stopped - not until the call returns - so a call that was cancelled
+# keeps the next one out for the one segment it takes the thread to notice.
+# Taken without waiting: a second call is refused, never queued.
+_whisper_busy = threading.Lock()
 _whisper_idle: Optional[asyncio.TimerHandle] = None
 # (asset_id, start, end, language) -> transcript. A video does not change, so a
 # second question about the same clip costs nothing.
@@ -1222,12 +1242,14 @@ def _load_whisper():
     try:
         return WhisperModel(TRANSCRIBE_MODEL, device=TRANSCRIBE_DEVICE,
                             compute_type=TRANSCRIBE_COMPUTE,
+                            cpu_threads=TRANSCRIBE_THREADS,
                             download_root=TRANSCRIBE_CACHE_DIR)
     except Exception:  # noqa: BLE001 - a card that cannot be had falls back to the processor
         if TRANSCRIBE_DEVICE == "cpu":
             raise
         log.warning("transcription on %s failed; falling back to the processor", TRANSCRIBE_DEVICE)
         return WhisperModel(TRANSCRIBE_MODEL, device="cpu", compute_type="int8",
+                            cpu_threads=TRANSCRIBE_THREADS,
                             download_root=TRANSCRIBE_CACHE_DIR)
 
 
@@ -1264,7 +1286,13 @@ async def _extract_audio(asset_id: str, start: Optional[float], end: Optional[fl
     return out or b""
 
 
-def _transcribe_pcm(model, pcm: bytes, language: Optional[str]) -> Dict[str, Any]:
+def _transcribe_pcm(model, pcm: bytes, language: Optional[str],
+                    stop: Optional[threading.Event] = None,
+                    deadline: Optional[float] = None) -> Dict[str, Any]:
+    """The segments Whisper hears, decoded one at a time. Between two segments
+    it looks at `stop` and the monotonic `deadline`: either one ends the work
+    there, and "stopped" says which ("cancelled" or "deadline") while
+    "reached" says how many seconds into the audio it got."""
     import numpy as np
 
     audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -1272,15 +1300,82 @@ def _transcribe_pcm(model, pcm: bytes, language: Optional[str]) -> Dict[str, Any
         audio, language=language, beam_size=5, vad_filter=True,
         condition_on_previous_text=False,
     )
+    done: List[Dict[str, Any]] = []
+    reached = 0.0
+    stopped: Optional[str] = None
+    pending = iter(segments)          # each next() is where the decoding happens
+    while True:
+        if stop is not None and stop.is_set():
+            stopped = "cancelled"
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            stopped = "deadline"
+            break
+        try:
+            s = next(pending)
+        except StopIteration:
+            break
+        reached = max(reached, float(s.end))
+        text = (s.text or "").strip()
+        if text:
+            done.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2),
+                         "text": text})
+    close = getattr(pending, "close", None)
+    if stopped and close:
+        close()
     return {
         "language": getattr(info, "language", language),
         "language_probability": round(float(getattr(info, "language_probability", 0) or 0), 2),
-        "segments": [
-            {"start": round(float(s.start), 2), "end": round(float(s.end), 2),
-             "text": (s.text or "").strip()}
-            for s in segments if (s.text or "").strip()
-        ],
+        "segments": done,
+        "stopped": stopped,
+        "reached": round(reached, 2),
     }
+
+
+def _whisper_job(pcm: bytes, language: Optional[str], stop: threading.Event,
+                 deadline: float) -> Dict[str, Any]:
+    """Load the model if it is not held, transcribe, and let go of _whisper_busy
+    when this thread is really done - whatever happened to the call."""
+    global _whisper
+    try:
+        model = _whisper
+        if model is None:
+            model = _whisper = _load_whisper()
+        return _transcribe_pcm(model, pcm, language, stop, deadline)
+    finally:
+        _whisper_busy.release()
+
+
+async def _transcribe_window(asset_id: str, lo: float, end: Optional[float],
+                             language: Optional[str], deadline: float) -> Optional[Dict[str, Any]]:
+    """One window's transcript, or None when Whisper is already busy.
+
+    The work runs in a thread, which Python cannot interrupt; it stops itself
+    at the next segment once the call is cancelled (the client went away, or
+    the request was cancelled) or the deadline passes."""
+    if not _whisper_busy.acquire(blocking=False):
+        return None
+    handed = False
+    try:
+        pcm = await _extract_audio(asset_id, lo or None, end)
+        if len(pcm) < 16000 * 2 // 2:            # under half a second of sound
+            return {"empty": True}
+        global _whisper_idle
+        if _whisper_idle is not None:            # not let go of while it is in use
+            _whisper_idle.cancel()
+            _whisper_idle = None
+        stop = threading.Event()
+        work = asyncio.get_running_loop().run_in_executor(
+            None, _whisper_job, pcm, language, stop, deadline)
+        handed = True                            # from here the thread releases _whisper_busy
+        try:
+            return await work
+        finally:
+            stop.set()
+            _hold_whisper_for_a_while()
+    finally:
+        if not handed:
+            _whisper_busy.release()
 
 
 def _clock(seconds: float) -> str:
@@ -1326,13 +1421,17 @@ async def immich_get_video_transcript(
     about the same clip again is instant.
 
     One call covers at most 20 minutes of audio; for a longer video pass
-    start_seconds/end_seconds and read it in windows.
+    start_seconds/end_seconds and read it in windows. A call answers within
+    about 200 seconds: if the window takes longer, it returns what it has and
+    names the start_seconds to call again with. One transcript is made at a
+    time; a call that arrives while another runs is told to try again shortly.
 
     Returns:
         str: a header (file, duration, language), then one line per stretch of
         speech as "[m:ss–m:ss] words", then a hint for fetching frames. A clip
         with no audio track, or with no speech in it, says so plainly.
     """
+    deadline = time.monotonic() + TRANSCRIBE_BUDGET_SECONDS
     try:
         meta = await _get_json(f"/api/assets/{asset_id}")
         if meta.get("type") != "VIDEO":
@@ -1361,17 +1460,13 @@ async def immich_get_video_transcript(
                (language or "").strip().lower() or None)
         result = _transcripts.get(key)
         if result is None:
-            pcm = await _extract_audio(asset_id, lo or None, end_seconds if end_seconds is not None else None)
-            if len(pcm) < 16000 * 2 // 2:            # under half a second of sound
+            result = await _transcribe_window(asset_id, lo, end_seconds, key[3], deadline)
+            if result is None:
+                return TRANSCRIBE_BUSY
+            if result.get("empty"):
                 return "The audio track is empty, so there is nothing to transcribe."
-            global _whisper
-            async with _whisper_lock:
-                if _whisper is None:
-                    _whisper = await asyncio.to_thread(_load_whisper)
-                model = _whisper
-                result = await asyncio.to_thread(_transcribe_pcm, model, pcm, key[3])
-                _hold_whisper_for_a_while()
-            _transcripts[key] = result
+            if not result.get("stopped"):
+                _transcripts[key] = result
 
         name = meta.get("originalFileName")
         head = f"{name}"
@@ -1385,14 +1480,27 @@ async def immich_get_video_transcript(
         if not language and result.get("language_probability", 1) < 0.6:
             head += (f" (detected with {result.get('language_probability')} confidence - "
                      "pass language= if it is wrong)")
+        more = ""
+        if result.get("stopped"):
+            go_on = math.floor(lo + float(result.get("reached") or 0.0))
+            more = (f"\n\nPartial: this call stopped at {_clock(go_on)} to answer within "
+                    f"{TRANSCRIBE_BUDGET_SECONDS:.0f} s. To go on, call again with "
+                    f"start_seconds={go_on}")
+            if end_seconds is not None:
+                more += f", end_seconds={end_seconds:g}"
+            if key[3]:
+                more += f", language='{key[3]}'"
+            more += "."
         segments = result.get("segments") or []
+        if not segments and more:
+            return head + "\n\nNo speech was heard before the call ran out of time." + more
         if not segments:
             return head + "\n\nNo speech was heard in this stretch."
         lines = [f"[{_clock(lo + s['start'])}–{_clock(lo + s['end'])}] {s['text']}"
                  for s in segments]
         tail = ("\n\nTimes are seconds into the video. To see a moment, call "
                 "immich_get_video_frames with timestamps at those seconds.")
-        return head + "\n\n" + "\n".join(lines) + tail
+        return head + "\n\n" + "\n".join(lines) + more + tail
     except WhisperMissing:
         return ("faster-whisper is not installed in this container, so the video cannot be "
                 "transcribed. Rebuild the image - requirements.txt installs it.")
