@@ -62,7 +62,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deploy_lock  # noqa: E402
@@ -173,7 +173,8 @@ def compose_up(svc: dict) -> subprocess.CompletedProcess:
     LIMITS. Compose records the override among the container's config files,
     so it is dropped from what the labels say and written afresh."""
     args = ["docker", "compose", "-p", svc["project"], "--project-directory", svc["workdir"]]
-    files = [f for f in svc["files"] if Path(f).name != LIMITS_FILE.name]
+    # Windows paths in the labels, whatever this runs on: split on \ and / both
+    files = [f for f in svc["files"] if PureWindowsPath(f).name != LIMITS_FILE.name]
     files.append(str(write_limits(svc["service"])))
     for f in files:
         args += ["-f", f]
