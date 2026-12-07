@@ -12,7 +12,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY immich_mcp.py .
+COPY immich_mcp.py whisper_worker.py ./
 
 # Last, so a new commit rebuilds one layer and not the pip install above it.
 ARG BUILD_SHA=dev
