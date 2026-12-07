@@ -22,6 +22,8 @@
       # below and held in memory only while it is being used.
       TRANSCRIBE_CACHE_DIR: /models
       # TRANSCRIBE_DEVICE: cuda   # with the graphics card given to the container
+      # Cores the model may use; the rest stay with Immich.
+      TRANSCRIBE_THREADS: 4
       # The soundtrack tools read music from here. Read-only: nothing writes to it.
       MUSIC_DIR: /music
       # immich_sync_google_album remembers the albums it synced here, on the
@@ -35,6 +37,12 @@
     depends_on:
       - immich-server
     restart: always
+    # A transcription is heavy. Inside this box a runaway is killed here instead
+    # of starving Immich or swapping the machine. ops/autodeploy.py applies the
+    # same limits on every deploy.
+    cpus: "4"
+    mem_limit: 4g
+    memswap_limit: 4g
 
   # Optional. Runs once per `docker compose up`, probes the server above against
   # a real asset out of your library, and writes selftest-out/report.json plus

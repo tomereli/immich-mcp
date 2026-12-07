@@ -17,4 +17,5 @@ Thumbs.db
 # What ops/autodeploy.py writes on the PC: its record, its lock, old checks
 ops/deployed.json
 ops/deploy.lock
+ops/compose-limits.yml
 .rollback-checks/

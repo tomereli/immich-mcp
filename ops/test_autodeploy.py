@@ -92,6 +92,7 @@ def machine(monkeypatch, tmp_path):
     m = Machine()
     monkeypatch.setattr(autodeploy, "_run", m.run)
     monkeypatch.setattr(autodeploy, "DEPLOY_LOCK", tmp_path / "deploy.lock")
+    monkeypatch.setattr(autodeploy, "LIMITS_FILE", tmp_path / "compose-limits.yml")
     monkeypatch.setattr(autodeploy, "live_build",
                         lambda svc: {} if m.running == "never" else {"sha": m.running})
     monkeypatch.setattr(autodeploy.time, "sleep", lambda s: None)
@@ -250,6 +251,43 @@ def test_the_service_is_read_off_the_container(machine):
                    "service": "immich-mcp-live", "files": [r"C:\live\docker-compose.yml"],
                    "workdir": r"C:\live", "image": IMAGE, "image_id": "sha256:running",
                    "url": "http://127.0.0.1:3002"}
+
+
+def _compose_files(call: list[str]) -> list[str]:
+    return [call[i + 1] for i, a in enumerate(call) if a == "-f"]
+
+
+def test_the_service_is_recreated_under_cpu_and_memory_limits(machine, tmp_path):
+    code, out = _deploy(tmp_path)
+
+    assert code == 0, out
+    up = next(c for c in machine.calls if c[:2] == ["docker", "compose"])
+    files = _compose_files(up)
+    assert files[0] == r"C:\live\docker-compose.yml"
+    limits = Path(files[-1])
+    assert limits == autodeploy.LIMITS_FILE
+    said = limits.read_text(encoding="utf-8")
+    assert '"immich-mcp-live":' in said
+    assert 'cpus: "4"' in said and 'mem_limit: "4g"' in said and 'memswap_limit: "4g"' in said
+
+
+def test_the_limits_file_compose_remembered_is_not_given_twice(machine, tmp_path):
+    machine.inspect[0]["Config"]["Labels"]["com.docker.compose.project.config_files"] = (
+        r"C:\live\docker-compose.yml,C:\old-checkout\ops\compose-limits.yml")
+    code, out = _deploy(tmp_path)
+
+    assert code == 0, out
+    up = next(c for c in machine.calls if c[:2] == ["docker", "compose"])
+    assert _compose_files(up) == [r"C:\live\docker-compose.yml", str(autodeploy.LIMITS_FILE)]
+
+
+def test_a_roll_back_is_recreated_under_the_same_limits(machine, tmp_path):
+    machine.verify_codes = [1]
+    _deploy(tmp_path)
+
+    ups = [c for c in machine.calls if c[:2] == ["docker", "compose"]]
+    assert len(ups) == 2
+    assert all(_compose_files(c)[-1] == str(autodeploy.LIMITS_FILE) for c in ups)
 
 
 def test_the_last_line_is_one_json_object(machine, tmp_path, capsys, monkeypatch):
