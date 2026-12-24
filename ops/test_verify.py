@@ -134,19 +134,97 @@ def test_no_token_means_the_gate_did_not_run(monkeypatch, capsys):
 
 
 CALLER = "caller-secret-token"
+MAIN, PRIVATE = "http://127.0.0.1:3002", "http://127.0.0.1:3009"
 
 
-def _run_with_caller(http):
+class FakePrivate:
+    """The private listener: caller tokens in, no trash tool."""
+
+    def __init__(self, takes=("Bearer " + CALLER,), trash=None):
+        self.takes = takes
+        self.trash = trash or {"isError": True, "content": [
+            {"type": "text", "text": "Unknown tool: immich_trash_assets"}]}
+        self.called: list[dict] = []
+
+    def __call__(self, method, url, body=None, headers=None, timeout=None):
+        assert url == PRIVATE + "/mcp"
+        if (headers or {}).get("Authorization") not in self.takes:
+            return 401, b'{"error":"unauthorized"}', "application/json"
+        message = json.loads(body)
+        result = {"tools": []}
+        if message["method"] == "tools/call":
+            self.called.append(message["params"])
+            result = self.trash
+        return 200, json.dumps({"jsonrpc": "2.0", "id": message["id"],
+                                "result": result}).encode(), "application/json"
+
+
+def _run_with_caller(main=None, private=None, private_url=PRIVATE):
+    main, private = main or FakeServer(), private or FakePrivate()
+
+    def http(method, url, *rest):
+        return (private if url.startswith(PRIVATE) else main)(method, url, *rest)
+
     lines = []
-    code = verify.run(verify.Server("http://127.0.0.1:3002", TOKEN, http=http), SHA,
-                      lines.append, callers={"agent": CALLER})
-    assert CALLER not in "\n".join(lines)
+    code = verify.run(verify.Server(MAIN, TOKEN, http=http), SHA,
+                      lines.append, callers={"agent": CALLER}, private_url=private_url)
+    assert CALLER not in "\n".join(lines) and TOKEN not in "\n".join(lines)
     return code, lines
 
 
-def test_a_caller_token_refused_on_the_main_port_is_green():
-    code, lines = _run_with_caller(FakeServer())
-    assert code == 0 and "ok   caller token" in lines
+def test_a_caller_token_that_opens_the_private_port_only_is_green():
+    private = FakePrivate()
+    code, lines = _run_with_caller(private=private)
+    assert code == 0, lines
+    for name in ("caller token", "private port", "private main token", "private trash"):
+        assert "ok   " + name in lines
+    # Even a server that has the tool is asked to trash nothing.
+    assert private.called == [{"name": "immich_trash_assets", "arguments": {"asset_ids": []}}]
+
+
+def test_a_private_port_that_refuses_a_caller_token_is_red():
+    code, lines = _run_with_caller(private=FakePrivate(takes=()))
+    assert code == 1
+    assert "FAIL private port: agent got HTTP 401, not 200" in lines
+
+
+def test_a_private_port_that_takes_the_main_token_is_red():
+    code, lines = _run_with_caller(
+        private=FakePrivate(takes=("Bearer " + CALLER, "Bearer " + TOKEN)))
+    assert code == 1
+    assert "FAIL private main token: the main token got HTTP 200, not 401" in lines
+
+
+@pytest.mark.parametrize("trash", [
+    {"isError": False, "content": [{"type": "text", "text": '{"trashed": 0}'}]},
+    {"isError": True, "content": [{"type": "text", "text": "Immich returned HTTP 400."}]},
+])
+def test_a_private_port_that_has_the_trash_tool_is_red(trash):
+    code, lines = _run_with_caller(private=FakePrivate(trash=trash))
+    assert code == 1
+    assert any(l.startswith("FAIL private trash: agent") for l in lines)
+
+
+def test_a_private_port_not_published_here_is_not_verified():
+    code, lines = _run_with_caller(private_url="")
+    assert code == verify.BUSY
+    assert lines[-1].startswith("did not run: ") and "private port" in lines[-1]
+    code, _ = _run_with_caller(FakeServer(build="d" * 40), private_url="")
+    assert code == 1
+
+
+def test_the_private_port_is_read_off_the_container():
+    info = _two_ports("PORT=3002", "MCP_PRIVATE_PORT=3009")
+    assert verify.private_url({}, inspect=lambda c: info) == "http://127.0.0.1:4009"
+    assert verify.private_url({}, inspect=lambda c: _two_ports("PORT=3002")) == ""
+    binding = info["HostConfig"]["PortBindings"]["3009/tcp"][0]
+    for host, reached in (("0.0.0.0", "127.0.0.1"), ("", "127.0.0.1"), ("100.64.0.7", "100.64.0.7")):
+        binding["HostIp"] = host
+        assert verify.private_url({}, inspect=lambda c: info) == "http://%s:4009" % reached
+    del info["HostConfig"]["PortBindings"]["3009/tcp"]
+    assert verify.private_url({}, inspect=lambda c: info) == ""
+    assert verify.private_url({"IMMICH_MCP_PRIVATE_URL": "http://h:2/"},
+                              inspect=lambda c: pytest.fail("asked docker")) == "http://h:2"
 
 
 def test_a_main_port_that_takes_a_caller_token_is_red():
@@ -163,8 +241,10 @@ def test_a_caller_token_that_cannot_be_sent_is_red_and_not_printed():
             raise ValueError("Invalid header value 'Bearer %s'" % CALLER)
         return fake(method, url, body, headers, timeout)
 
-    code, lines = _run_with_caller(http)
-    assert code == 1 and any(l.startswith("FAIL caller token: agent") for l in lines)
+    code, lines = _run_with_caller(http, http)
+    assert code == 1
+    for name in ("caller token", "private port", "private trash"):
+        assert any(l.startswith("FAIL %s: agent" % name) for l in lines)
 
 
 def _two_ports(*env):

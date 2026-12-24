@@ -201,6 +201,8 @@ async def _post_json(path: str, payload: Dict[str, Any]) -> Any:
 
 def _error(exc: Exception) -> str:
     """One place that turns exceptions into something an agent can act on."""
+    if isinstance(exc, SearchRefused):
+        return str(exc)
     if isinstance(exc, ImmichDown):
         where = (
             f"Check that {IMMICH_HOST_HINT} is powered on and that Docker is running."
@@ -689,7 +691,7 @@ async def immich_get_image(
         On failure, a single TextContent explaining what went wrong.
     """
     try:
-        meta = await _get_json(f"/api/assets/{asset_id}")
+        meta = await _asset(asset_id)
         if meta.get("type") == "VIDEO":
             return [
                 TextContent(
@@ -769,7 +771,7 @@ async def immich_get_asset_metadata(
         }
     """
     try:
-        meta = await _get_json(f"/api/assets/{asset_id}")
+        meta = await _asset(asset_id)
         exif = meta.get("exifInfo") or {}
         try:
             albums = await _get_json("/api/albums", params={"assetId": asset_id})
@@ -971,7 +973,7 @@ async def immich_get_video_frames(
                 "have not seen yet; use timestamps once you know where to look."
             ))]
 
-        meta = await _get_json(f"/api/assets/{asset_id}")
+        meta = await _asset(asset_id)
         if meta.get("type") != "VIDEO":
             return [TextContent(type="text", text=(
                 f"{meta.get('originalFileName')} is an image, not a video. "
@@ -1134,7 +1136,7 @@ async def immich_get_video_clip(
     import tempfile
 
     try:
-        meta = await _get_json(f"/api/assets/{asset_id}")
+        meta = await _asset(asset_id)
         if meta.get("type") != "VIDEO":
             return [TextContent(type="text", text=(
                 f"{meta.get('originalFileName')} is an image, not a video. "
@@ -1319,7 +1321,7 @@ async def immich_get_original(
             return say("asset_id must be an id from a listing or a search. To ask by file "
                        "name, pass filename.")
 
-        meta = await _get_json(f"/api/assets/{asset_id}")
+        meta = await _asset(asset_id)
         name = meta.get("originalFileName") or asset_id
         cap = VIDEO_CLIP_MAX_MB * 1024 * 1024
 
@@ -1551,7 +1553,7 @@ async def immich_get_video_transcript(
     """
     deadline = time.monotonic() + TRANSCRIBE_BUDGET_SECONDS
     try:
-        meta = await _get_json(f"/api/assets/{asset_id}")
+        meta = await _asset(asset_id)
         if meta.get("type") != "VIDEO":
             return (f"{meta.get('originalFileName')} is an image, not a video. "
                     "Use immich_get_image for photographs.")
@@ -1682,12 +1684,12 @@ class AssetKind(str, Enum):
 
 # Immich's search endpoints take at most this many results in one page.
 IMMICH_SEARCH_PAGE_MAX = 1000
-_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.I)
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class SearchRefused(Exception):
-    """An argument this tool can answer only with a sentence, not a search."""
+    """An argument a tool can answer only with a sentence, not a request to Immich."""
 
 
 def _search_time(value: Optional[str], name: str, end_of_day: bool) -> Optional[str]:
@@ -1738,11 +1740,26 @@ async def _person_id(person: str) -> str:
 EXCLUDE_SCAN_PAGE = 250
 
 
+# httpx resolves ../ in a URL, so an id that goes into a path is checked first:
+# anything but a UUID could name another Immich endpoint.
 def _check_album_id(album: str) -> None:
     if not _UUID_RE.match(album):
         raise SearchRefused(
             f"{album!r} is not an album id. Album ids come from immich_list_albums."
         )
+
+
+def _check_asset_id(asset: str) -> None:
+    if not _UUID_RE.match(asset):
+        raise SearchRefused(
+            f"{asset!r} is not an asset id. Asset ids come from a listing or a search."
+        )
+
+
+async def _asset(asset_id: str) -> Dict[str, Any]:
+    """What Immich knows about one asset, or SearchRefused when that is not an id."""
+    _check_asset_id(asset_id)
+    return await _get_json(f"/api/assets/{asset_id}")
 
 
 def _no_such_album(album: str) -> SearchRefused:
@@ -3097,6 +3114,9 @@ async def immich_add_to_album(
              or an error string.
     """
     try:
+        _check_album_id(album_id)
+        for asset in asset_ids:
+            _check_asset_id(asset)
         r = (await _request("PUT", f"/api/albums/{album_id}/assets",
                             json={"ids": asset_ids})).json()
         return json.dumps(r, ensure_ascii=False, indent=1)
@@ -3195,6 +3215,8 @@ if MCP_MODE == "full":
                  or a plain-language error string.
         """
         try:
+            if album_id:
+                _check_album_id(album_id)
             raw = base64.b64decode(image_base64, validate=False)
             now = datetime.now(timezone.utc).isoformat()
             when = (taken_at or "").strip() or now
@@ -3261,6 +3283,7 @@ if MCP_MODE == "full":
                  or a plain-language error string.
         """
         try:
+            _check_album_id(album_id)
             payload: Dict[str, Any] = {}
             if name is not None:
                 payload["albumName"] = name
@@ -3296,6 +3319,7 @@ if MCP_MODE == "full":
                  or a plain-language error string.
         """
         try:
+            _check_album_id(album_id)
             r = (await _request("DELETE", f"/api/albums/{album_id}/assets",
                                 json={"ids": asset_ids})).json()
             return json.dumps(r, ensure_ascii=False, indent=1)
@@ -3319,6 +3343,7 @@ if MCP_MODE == "full":
             str: JSON {"deleted_album_id": str, "assets_kept": int} or an error string.
         """
         try:
+            _check_album_id(album_id)
             # Report how many assets survive, so the caller can see nothing was lost.
             kept = len(await _album_assets(album_id))
             await _request("DELETE", f"/api/albums/{album_id}")

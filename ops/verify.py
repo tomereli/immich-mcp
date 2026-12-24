@@ -16,7 +16,14 @@ Every check prints one line, `ok   <name>` or `FAIL <name>: <why>`:
                   library: no error, JSON with a list of albums
   wrong token     cross-fire: a wrong token, and no token, are refused (401)
   caller token    every token in MCP_CALLER_TOKENS is refused here too (401):
-                  it belongs to the private listener. Not asked when none is set
+                  it belongs to the private listener
+
+and on the private listener, when MCP_CALLER_TOKENS is set:
+
+  private port        every caller token is accepted (200)
+  private main token  the main token is refused (401)
+  private trash       immich_trash_assets, called by name with no asset, is
+                      an unknown tool
 
 It only reads. Nothing here uploads, edits or removes anything in the
 library, and no token is ever printed.
@@ -25,10 +32,12 @@ Where it asks: IMMICH_MCP_URL (e.g. http://127.0.0.1:3002), else the main
 port the container IMMICH_MCP_CONTAINER (immich_mcp_live) publishes. The
 token: IMMICH_MCP_BEARER_TOKEN, else that container's own MCP_BEARER_TOKEN.
 The caller tokens: IMMICH_MCP_CALLER_TOKENS, else its MCP_CALLER_TOKENS.
+The private listener: IMMICH_MCP_PRIVATE_URL, else where that container
+publishes MCP_PRIVATE_PORT.
 
-Exit codes: 0 every check green; 1 a check is red; 3 the checks could not
-run (no token to ask with, docker cannot say where the server is) - which is
-not a red, because nothing was asked.
+Exit codes: 0 every check green; 1 a check is red; 3 checks could not run (no
+token to ask with, docker cannot say where the server is, the private port is
+not published on this machine) and none that ran is red.
 
 Stdlib only: this runs outside the server's virtualenv.
 """
@@ -107,6 +116,16 @@ def caller_tokens(environ=None, inspect=None) -> dict[str, str]:
         setting = container_info.env(info).get("MCP_CALLER_TOKENS", "")
     pairs = (entry.partition("=") for entry in setting.split(","))
     return {name.strip(): token.strip() for name, _, token in pairs if token.strip()}
+
+
+def private_url(environ=None, inspect=None) -> str:
+    """Base url of the private listener, or "" when it is not published here."""
+    environ = os.environ if environ is None else environ
+    url = (environ.get("IMMICH_MCP_PRIVATE_URL") or "").rstrip("/")
+    if url:
+        return url
+    address = container_info.private_address((inspect or _docker_inspect)(CONTAINER))
+    return "http://" + address if address else ""
 
 
 # ------------------------------------------------------------------ asking
@@ -210,7 +229,42 @@ def _first_text(result: dict) -> str:
     return ""
 
 
-def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = None) -> int:
+def check_answers(server: Server, tokens: dict, want: int) -> str:
+    """"" when tools/list answers every one of {label: token} with HTTP `want`."""
+    said = []
+    for label, token in tokens.items():
+        try:
+            code, _, _ = server.post({"jsonrpc": "2.0", "id": 0, "method": "tools/list",
+                                      "params": {}}, token)
+        except (OSError, ValueError) as exc:
+            # The type alone: http.client quotes a header it will not send.
+            said.append("%s was not answered: %s" % (label, type(exc).__name__))
+            continue
+        if code != want:
+            said.append("%s got HTTP %d, not %d" % (label, code, want))
+    return "; ".join(said)
+
+
+def check_no_trash(base: str, callers: dict[str, str], http) -> str:
+    """"" when no caller finds immich_trash_assets. Called with no asset, so a
+    server that has the tool trashes nothing."""
+    said = []
+    for label, token in callers.items():
+        try:
+            result = Server(base, token, http=http).rpc(
+                "tools/call", {"name": "immich_trash_assets", "arguments": {"asset_ids": []}})
+            text = _first_text(result) if result.get("isError") else "the call went through"
+        except RuntimeError as exc:
+            text = str(exc)
+        except (OSError, ValueError) as exc:
+            text = "not answered: %s" % type(exc).__name__
+        if "unknown tool" not in text.lower():
+            said.append("%s: %s" % (label, text[:200]))
+    return "; ".join(said)
+
+
+def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = None,
+        private_url: str = "") -> int:
     failed = 0
 
     def report(name: str, why: str) -> None:
@@ -244,23 +298,19 @@ def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = No
     except (OSError, ValueError, RuntimeError) as exc:
         report("read", str(exc)[:300])
 
-    def not_refused(tokens: dict) -> str:
-        said = []
-        for label, token in tokens.items():
-            try:
-                code, _, _ = server.post({"jsonrpc": "2.0", "id": 0, "method": "tools/list",
-                                          "params": {}}, token)
-            except (OSError, ValueError) as exc:
-                # The type alone: http.client quotes a header it will not send.
-                said.append("%s was not answered: %s" % (label, type(exc).__name__))
-                continue
-            if code != 401:
-                said.append("%s got HTTP %d, not 401" % (label, code))
-        return "; ".join(said)
-
-    report("wrong token", not_refused({"a wrong token": WRONG_TOKEN, "no token": None}))
+    report("wrong token",
+           check_answers(server, {"a wrong token": WRONG_TOKEN, "no token": None}, 401))
     if callers:
-        report("caller token", not_refused(callers))
+        report("caller token", check_answers(server, callers, 401))
+    if callers and private_url:
+        private = Server(private_url, server.token, http=server.http)
+        report("private port", check_answers(private, callers, 200))
+        report("private main token",
+               check_answers(private, {"the main token": server.token}, 401))
+        report("private trash", check_no_trash(private_url, callers, server.http))
+    elif callers and not failed:
+        say("did not run: the private port is not published here, so its checks were not asked")
+        return BUSY
 
     say("%s: %d check(s) failed" % ("red" if failed else "green", failed) if failed
         else "green: the running server is %s" % sha[:12])
@@ -285,7 +335,13 @@ def main(argv=None) -> int:
     except CannotRun as exc:
         print("caller token not asked: %s" % exc)
         callers = {}
-    return run(Server(base, token), args.expect_sha, callers=callers)
+    private = ""
+    if callers:
+        try:
+            private = private_url()
+        except CannotRun as exc:
+            print("private port not found: %s" % exc)
+    return run(Server(base, token), args.expect_sha, callers=callers, private_url=private)
 
 
 if __name__ == "__main__":
