@@ -138,6 +138,14 @@ def test_a_green_deploy_goes_in_order_and_touches_one_service(machine, tmp_path)
     assert "no phone" in out["opened"]
 
 
+def test_the_main_port_is_the_address_when_two_are_published(machine):
+    machine.inspect[0]["Config"]["Env"] = ["PORT=3002", "MCP_PRIVATE_PORT=3009"]
+    machine.inspect[0]["HostConfig"]["PortBindings"] = {
+        "3009/tcp": [{"HostIp": "127.0.0.1", "HostPort": "4009"}],
+        "3002/tcp": [{"HostIp": "127.0.0.1", "HostPort": "4002"}]}
+    assert autodeploy.service_of()["url"] == "http://127.0.0.1:4002"
+
+
 def test_the_suite_is_read_before_anything_is_built(machine, tmp_path, monkeypatch):
     asked = []
 

@@ -7,8 +7,11 @@ resized and JPEG-encoded, never as links.
 
 Capability is set by MCP_MODE on this server rather than by the Immich API key: the
 key is local and never leaves the machine, while this endpoint is the exposed one.
-MCP_MODE=read registers only read tools; MCP_MODE=full adds upload and album tools.
+MCP_MODE=read registers only read tools; MCP_MODE=full adds upload, album and tag tools.
 Neither mode registers anything that deletes.
+
+MCP_CALLER_TOKENS gives other callers a key each, on a second listener of their own
+(MCP_PRIVATE_PORT) with fewer tools and smaller renditions.
 
 Transport is streamable HTTP with stateless JSON responses, because the intended
 client is a hosted assistant that only connects to remote URL-based MCP servers.
@@ -16,7 +19,10 @@ client is a hosted assistant that only connects to remote URL-based MCP servers.
 
 import asyncio
 import base64
+import contextvars
+import copy
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -31,10 +37,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 from PIL import Image as PILImage
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
 from pydantic import BaseModel, ConfigDict, Field
@@ -56,7 +64,7 @@ HTTP_TIMEOUT = 30.0
 # The key is local and never leaves the machine; this endpoint is the exposed one,
 # so this is where "what may it do" belongs.
 #   read  - list/inspect/fetch only. Write tools are never registered.
-#   full  - adds upload, album creation, and adding assets to albums.
+#   full  - adds upload, album creation, adding assets to albums, and tagging.
 # Nothing in either mode can delete. That is deliberate and not configurable.
 MCP_MODE = os.environ.get("MCP_MODE", "read").strip().lower()
 if MCP_MODE not in ("read", "full"):
@@ -83,6 +91,48 @@ if not IMMICH_API_KEY:
 if not MCP_BEARER_TOKEN:
     raise SystemExit("MCP_BEARER_TOKEN is not set. Refusing to start an unauthenticated tunnel.")
 
+PORT = int(os.environ.get("PORT", "3000"))
+
+
+def _caller_tokens(setting: str) -> Dict[str, str]:
+    """{caller: token} from "name=token,name=token".
+
+    An entry that cannot be honoured stops the start, and is named by its
+    position: anything that sits in this setting may be a secret."""
+    callers: Dict[str, str] = {}
+    entries = [e.strip() for e in setting.split(",") if e.strip()]
+    for at, entry in enumerate(entries, start=1):
+        name, _, token = entry.partition("=")
+        name, token = name.strip(), token.strip()
+        if not (name and token):
+            raise SystemExit(f"MCP_CALLER_TOKENS: entry {at} is not name=token.")
+        if name in callers:
+            raise SystemExit(f"MCP_CALLER_TOKENS: entry {at} repeats a caller's name.")
+        if not re.fullmatch(r"[!-~]+", token):
+            raise SystemExit(f"MCP_CALLER_TOKENS: the token of entry {at} has a character that "
+                             "cannot travel in a header. Use letters and digits.")
+        if token in callers.values():
+            raise SystemExit(f"MCP_CALLER_TOKENS: entry {at} has another caller's token, so "
+                             "neither could be revoked alone.")
+        if token == MCP_BEARER_TOKEN:
+            raise SystemExit(f"MCP_CALLER_TOKENS: entry {at} is MCP_BEARER_TOKEN, which opens "
+                             "the main port. Give the caller a token of its own.")
+        callers[name] = token
+    return callers
+
+
+def _private_port(setting: str) -> int:
+    if not (setting.isascii() and setting.isdigit() and 0 < int(setting) < 65536):
+        raise SystemExit("MCP_CALLER_TOKENS is set, so MCP_PRIVATE_PORT must be a port number.")
+    if int(setting) == PORT:
+        raise SystemExit("MCP_PRIVATE_PORT must differ from PORT, the main listener's.")
+    return int(setting)
+
+
+CALLER_TOKENS = _caller_tokens(os.environ.get("MCP_CALLER_TOKENS", ""))
+PRIVATE_PORT = (_private_port(os.environ.get("MCP_PRIVATE_PORT", "").strip())
+                if CALLER_TOKENS else None)
+
 # Endpoint at /mcp to match the convention every other MCP server uses, so the same
 # probe scripts and connector config work against either implementation.
 #
@@ -98,13 +148,21 @@ _security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 # note above BearerAuth for why that is load-bearing and not merely tidy.
 MCP_PATH = "/mcp"
 
-mcp = FastMCP(
-    "immich_mcp",
-    stateless_http=True,
-    json_response=True,
-    streamable_http_path=MCP_PATH,
-    transport_security=_security,
-)
+_TRANSPORT = {"stateless_http": True, "json_response": True,
+              "streamable_http_path": MCP_PATH, "transport_security": _security}
+
+mcp = FastMCP("immich_mcp", **_TRANSPORT)
+
+# The most a caller token gets: the long edge of an image, and the p of a clip.
+# immich_get_original is the one way past them.
+CALLER_LONG_EDGE = 1600
+CALLER_CLIP_P = 720
+_for_a_caller: contextvars.ContextVar[bool] = contextvars.ContextVar("for_a_caller", default=False)
+
+
+def _capped(asked: int, most: int) -> int:
+    """`asked`, held to `most` when the call came in with a caller token."""
+    return min(asked, most) if _for_a_caller.get() else asked
 
 # --------------------------------------------------------------------------- helpers
 
@@ -906,6 +964,7 @@ async def immich_get_video_frames(
         On failure, a single TextContent explaining why.
     """
     try:
+        max_dimension = _capped(max_dimension, CALLER_LONG_EDGE)
         if (timestamps is None) == (count is None):
             return [TextContent(type="text", text=(
                 "Pass exactly one of timestamps or count. Use count to sample a clip you "
@@ -1100,7 +1159,7 @@ async def immich_get_video_clip(
                 f"The window is empty: start {lo:.2f}s is not before end {hi:.2f}s."
             ))]
 
-        n = int(max_height)
+        n = _capped(int(max_height), CALLER_CLIP_P)
         # The short edge is capped, after autorotate has stood the frame up. -2
         # keeps the other edge even, which H.264 in yuv420p requires.
         scale = (f"scale='if(lt(iw,ih),min(iw,{n}),-2)':'if(lt(iw,ih),-2,min(ih,{n}))'")
@@ -1177,6 +1236,116 @@ async def immich_get_video_clip(
         ]
     except Exception as exc:  # noqa: BLE001
         return [TextContent(type="text", text=_error(exc))]
+
+
+# --------------------------------------------------------------------------- originals
+
+
+async def _fetch_original(asset_id: str, cap: float) -> tuple:
+    """(bytes, size, content type) of the stored file. Over `cap` the bytes are
+    None, and the size is what Immich announced, or None."""
+    try:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            async with client.stream("GET", f"{IMMICH_URL}/api/assets/{asset_id}/original",
+                                     headers=_headers()) as resp:
+                resp.raise_for_status()
+                kind = resp.headers.get("content-type", "").split(";")[0].strip()
+                announced = resp.headers.get("content-length", "")
+                if announced.isdigit() and int(announced) > cap:
+                    return None, int(announced), kind
+                data = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    data += chunk
+                    if len(data) > cap:
+                        return None, None, kind
+                return bytes(data), len(data), kind
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+        raise ImmichDown(str(exc)) from exc
+
+
+@mcp.tool(
+    name="immich_get_original",
+    annotations={
+        "title": "Get the original file of a photo or video",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def immich_get_original(
+    asset_id: Annotated[Optional[str], Field(
+        description="Asset id from any listing or search. Pass this or filename.")] = None,
+    filename: Annotated[Optional[str], Field(
+        description="The file's name in Immich, e.g. IMG_1234.HEIC, in any case. If several "
+                    "assets carry it, they are listed and none is returned.")] = None,
+) -> list:
+    """Return the ORIGINAL file of one photo or video, byte for byte.
+
+    For when the file itself is wanted: full resolution, the camera's own format
+    (often HEIC or MOV), all its metadata. To look at a picture use
+    immich_get_image, and for a piece of a video immich_get_video_clip; both are
+    far smaller.
+
+    The file is capped at MCP_VIDEO_CLIP_MAX_MB (20 by default), as clips are.
+    Over it, the call is refused with the file's size.
+
+    Returns:
+        list: a TextContent line (file name, asset id, size, type), then an
+        EmbeddedResource with the file. On failure, a single TextContent saying why.
+    """
+    def say(text: str) -> list:
+        return [TextContent(type="text", text=text)]
+
+    try:
+        asset_id, filename = (asset_id or "").strip(), (filename or "").strip()
+        if bool(asset_id) == bool(filename):
+            return say("Pass exactly one of asset_id or filename.")
+        if filename:
+            # Immich matches part of a name; only the whole of it counts here.
+            named = [a for a in await _search_all({"originalFileName": filename})
+                     if (a.get("originalFileName") or "").casefold() == filename.casefold()]
+            if not named:
+                return say(f"No asset in Immich is called {filename}. immich_search finds "
+                           "assets by date, place, person or content.")
+            if len(named) > 1:
+                listed = "; ".join(f"{a.get('id')} taken {a.get('fileCreatedAt')}"
+                                   for a in named[:20])
+                return say(f"{len(named)} assets are called {filename}. Call again with the "
+                           f"asset_id of one: {listed}"
+                           + ("; and more." if len(named) > 20 else "."))
+            asset_id = named[0].get("id") or ""
+        if not _UUID_RE.match(asset_id):
+            return say("asset_id must be an id from a listing or a search. To ask by file "
+                       "name, pass filename.")
+
+        meta = await _get_json(f"/api/assets/{asset_id}")
+        name = meta.get("originalFileName") or asset_id
+        cap = VIDEO_CLIP_MAX_MB * 1024 * 1024
+
+        def over(size: Optional[int]) -> list:
+            big = f"{size / 1048576:.1f} MB" if size else f"more than {VIDEO_CLIP_MAX_MB:g} MB"
+            return say(f"{name} is {big}, over the {VIDEO_CLIP_MAX_MB:g} MB cap for one answer. "
+                       + ("immich_get_video_clip cuts a window of it."
+                          if meta.get("type") == "VIDEO" else
+                          "immich_get_image returns it smaller."))
+
+        known = (meta.get("exifInfo") or {}).get("fileSizeInByte")
+        if known and int(known) > cap:
+            return over(int(known))
+        data, size, kind = await _fetch_original(asset_id, cap)
+        if data is None:
+            return over(size)
+        mime = meta.get("originalMimeType") or kind or "application/octet-stream"
+        return [
+            TextContent(type="text", text=(
+                f"{name} ({asset_id}): the original file, {size / 1048576:.1f} MB, {mime}.")),
+            EmbeddedResource(type="resource", resource=BlobResourceContents(
+                uri=f"immich://asset/{asset_id}/original/{quote(name, safe='')}", mimeType=mime,
+                blob=base64.b64encode(data).decode("ascii"))),
+        ]
+    except Exception as exc:  # noqa: BLE001
+        return say(_error(exc))
 
 
 # --------------------------------------------------------------------------- transcripts
@@ -2832,8 +3001,9 @@ async def music_compose(
 
 
 # --------------------------------------------------------------------------- writes
-# Registered only when MCP_MODE=full. In read mode these tools do not exist at all -
-# they are absent from tools/list, so there is nothing for a client to talk itself into.
+# On the main port, registered only when MCP_MODE=full. In read mode these tools do not
+# exist there at all - they are absent from tools/list, so there is nothing for a client
+# to talk itself into.
 #
 # One rule holds across everything below: NOTHING HERE DESTROYS A PHOTOGRAPH.
 #
@@ -2849,7 +3019,137 @@ async def music_compose(
 # that can reach it: an agent acting on a misheard "clean that up" should cost a click
 # to undo, not a photograph. Emptying the trash is done in Immich's own UI, by a human.
 
+# What a caller token (MCP_CALLER_TOKENS) reaches on the private listener, whatever
+# MCP_MODE says: every read tool registered above, held to the caller's caps, and three
+# tools that only add. A tool registered on `mcp` below this line is not a caller's.
+
+# The argument that sets the size, per tool, and the most a caller may ask of it.
+CALLER_CAPS = {"immich_get_image": ("max_dimension", CALLER_LONG_EDGE),
+               "immich_get_video_frames": ("max_dimension", CALLER_LONG_EDGE),
+               "immich_get_video_clip": ("max_height", CALLER_CLIP_P)}
+
+
+class CallerMCP(FastMCP):
+    """The server behind the private listener: every call is marked as a caller's."""
+
+    async def call_tool(self, name: str, arguments: Dict[str, Any]) -> Any:
+        mark = _for_a_caller.set(True)
+        try:
+            return await super().call_tool(name, arguments)
+        finally:
+            _for_a_caller.reset(mark)
+
+
+def _caller_tool(tool: Tool) -> Tool:
+    """The tool as a caller reads it: its cap is in the schema too."""
+    if tool.name not in CALLER_CAPS:
+        return tool
+    arg, most = CALLER_CAPS[tool.name]
+    parameters = copy.deepcopy(tool.parameters)
+    schema = parameters["properties"][arg]
+    schema["maximum"] = min(schema["maximum"], most)
+    schema["default"] = min(schema["default"], most)
+    return tool.model_copy(update={"parameters": parameters})
+
+
+caller_mcp = CallerMCP("immich_mcp", **_TRANSPORT,
+                       tools=[_caller_tool(t) for t in mcp._tool_manager.list_tools()])
+
+
+@caller_mcp.tool(
+    name="immich_create_album",
+    annotations={"title": "Create an Immich album", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+async def immich_create_album(
+    name: Annotated[str, Field(description="Album name.")],
+    description: Annotated[Optional[str], Field(description="Optional description.")] = None,
+) -> str:
+    """Create a new, empty album.
+
+    Returns:
+        str: JSON {"album_id": str, "name": str} or an error string.
+    """
+    try:
+        payload: Dict[str, Any] = {"albumName": name}
+        if description:
+            payload["description"] = description
+        a = (await _request("POST", "/api/albums", json=payload)).json()
+        return json.dumps({"album_id": a.get("id"), "name": a.get("albumName")},
+                          ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@caller_mcp.tool(
+    name="immich_add_to_album",
+    annotations={"title": "Add existing assets to an album", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def immich_add_to_album(
+    album_id: Annotated[str, Field(description="Target album id.")],
+    asset_ids: Annotated[List[str], Field(description="Asset ids to add.")],
+) -> str:
+    """Add assets that already exist in Immich to an album. Never removes any.
+
+    Returns:
+        str: JSON list of {"id": str, "success": bool, "error": str|null}
+             or an error string.
+    """
+    try:
+        r = (await _request("PUT", f"/api/albums/{album_id}/assets",
+                            json={"ids": asset_ids})).json()
+        return json.dumps(r, ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@caller_mcp.tool(
+    name="immich_tag_assets",
+    annotations={"title": "Tag assets by tag name", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def immich_tag_assets(
+    tag: Annotated[str, Field(description="Tag name, created if absent. A slash nests: "
+                                          "Trips/Rome is the tag Rome under Trips.")],
+    asset_ids: Annotated[List[str], Field(description="Asset ids to tag.")],
+) -> str:
+    """Put a tag on assets that already exist in Immich. Never removes one.
+
+    Returns:
+        str: JSON {"tag_id": str, "tag": str,
+                   "assets": [{"id": str, "success": bool, "error": str|null}]}
+             where error "duplicate" means the asset already had the tag,
+             or an error string.
+    """
+    try:
+        # Checked before the tag is made, so a refused call leaves no empty tag.
+        name = "/".join(part.strip() for part in tag.split("/") if part.strip())
+        ids = list(dict.fromkeys(i.strip() for i in asset_ids))
+        if not name:
+            return "Nothing was tagged: the tag has no name."
+        if not ids:
+            return "Nothing was tagged: asset_ids is empty."
+        if not all(_UUID_RE.match(i) for i in ids):
+            return "Nothing was tagged: asset_ids must be ids from a listing or a search."
+        made = (await _request("PUT", "/api/tags", json={"tags": [name]})).json()[0]
+        done = (await _request("PUT", f"/api/tags/{made['id']}/assets", json={"ids": ids})).json()
+        return json.dumps({"tag_id": made["id"], "tag": made.get("value") or name, "assets": done},
+                          ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
 if MCP_MODE == "full":
+
+    # The main port has the same three.
+    _notes = {t.name: t.annotations for t in caller_mcp._tool_manager.list_tools()}
+    mcp.tool(name="immich_create_album",
+             annotations=_notes["immich_create_album"])(immich_create_album)
+    mcp.tool(name="immich_add_to_album",
+             annotations=_notes["immich_add_to_album"])(immich_add_to_album)
+    mcp.tool(name="immich_tag_assets",
+             annotations=_notes["immich_tag_assets"])(immich_tag_assets)
 
     async def _find_album_by_name(name: str) -> Optional[Dict[str, Any]]:
         """Case-insensitive exact match, so 'hoya' finds the album called 'Hoya'."""
@@ -2941,52 +3241,6 @@ if MCP_MODE == "full":
                 },
                 ensure_ascii=False, indent=1,
             )
-        except Exception as exc:  # noqa: BLE001
-            return _error(exc)
-
-    @mcp.tool(
-        name="immich_create_album",
-        annotations={"title": "Create an Immich album", "readOnlyHint": False,
-                     "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    )
-    async def immich_create_album(
-        name: Annotated[str, Field(description="Album name.")],
-        description: Annotated[Optional[str], Field(description="Optional description.")] = None,
-    ) -> str:
-        """Create a new, empty album.
-
-        Returns:
-            str: JSON {"album_id": str, "name": str} or an error string.
-        """
-        try:
-            payload: Dict[str, Any] = {"albumName": name}
-            if description:
-                payload["description"] = description
-            a = (await _request("POST", "/api/albums", json=payload)).json()
-            return json.dumps({"album_id": a.get("id"), "name": a.get("albumName")},
-                              ensure_ascii=False, indent=1)
-        except Exception as exc:  # noqa: BLE001
-            return _error(exc)
-
-    @mcp.tool(
-        name="immich_add_to_album",
-        annotations={"title": "Add existing assets to an album", "readOnlyHint": False,
-                     "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-    )
-    async def immich_add_to_album(
-        album_id: Annotated[str, Field(description="Target album id.")],
-        asset_ids: Annotated[List[str], Field(description="Asset ids to add.")],
-    ) -> str:
-        """Add assets that already exist in Immich to an album. Never removes any.
-
-        Returns:
-            str: JSON list of {"id": str, "success": bool, "error": str|null}
-                 or an error string.
-        """
-        try:
-            r = (await _request("PUT", f"/api/albums/{album_id}/assets",
-                                json={"ids": asset_ids})).json()
-            return json.dumps(r, ensure_ascii=False, indent=1)
         except Exception as exc:  # noqa: BLE001
             return _error(exc)
 
@@ -3709,8 +3963,19 @@ if MCP_MODE == "full":
 OPEN_PATHS = frozenset({"/healthz"})
 
 
+def _is_one_of(given: str, tokens: List[str]) -> bool:
+    return any([hmac.compare_digest(given.encode(), t.encode()) for t in tokens])
+
+
 class BearerAuth(BaseHTTPMiddleware):
-    """The tunnel URL is guessable in principle; this makes knowing it insufficient."""
+    """The tunnel URL is guessable in principle; this makes knowing it insufficient.
+
+    Each listener takes its own `tokens` and no other's."""
+
+    def __init__(self, app, tokens: List[str], allow_query: bool = False):
+        super().__init__(app)
+        self.tokens = tokens
+        self.allow_query = allow_query
 
     async def dispatch(self, request, call_next):
         path = request.url.path
@@ -3723,13 +3988,13 @@ class BearerAuth(BaseHTTPMiddleware):
             return JSONResponse({"error": "not_found"}, status_code=404)
 
         header = request.headers.get("authorization", "")
-        if header.startswith("Bearer ") and header[7:] == MCP_BEARER_TOKEN:
+        if header.startswith("Bearer ") and _is_one_of(header[7:], self.tokens):
             return await call_next(request)
 
         # Fallback for clients that cannot attach a custom header. Off by default:
         # tokens in query strings leak into proxy and server logs, so only enable
         # this if the connector UI leaves no other option.
-        if ALLOW_QUERY_TOKEN and request.query_params.get("token") == MCP_BEARER_TOKEN:
+        if self.allow_query and _is_one_of(request.query_params.get("token", ""), self.tokens):
             return await call_next(request)
 
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -3742,11 +4007,17 @@ async def _healthz(_request):
 
 app = mcp.streamable_http_app()
 app.router.routes.append(Route("/healthz", _healthz))
-app.add_middleware(BearerAuth)
+app.add_middleware(BearerAuth, tokens=[MCP_BEARER_TOKEN], allow_query=ALLOW_QUERY_TOKEN)
+
+# The private listener: /mcp and nothing else, a token in the header and never in the URL.
+private_app = None
+if CALLER_TOKENS:
+    private_app = caller_mcp.streamable_http_app()
+    private_app.add_middleware(BearerAuth, tokens=list(CALLER_TOKENS.values()))
 
 
 class RedactToken(logging.Filter):
-    """Keep the bearer token out of the access log.
+    """Keep every token out of the access log.
 
     Uvicorn logs the full request line, so ?token=... would otherwise sit in
     `docker logs` in plaintext indefinitely. TLS protects the token in flight;
@@ -3755,16 +4026,34 @@ class RedactToken(logging.Filter):
     """
 
     _pat = re.compile(r"(token=)[^&\s\"']+")
+    # Longest first, so a token that begins with another leaves no tail behind.
+    _known = sorted([MCP_BEARER_TOKEN, *CALLER_TOKENS.values()], key=len, reverse=True)
+
+    def _clean(self, text: str) -> str:
+        text = self._pat.sub(r"\1[REDACTED]", text)
+        for token in self._known:
+            text = text.replace(token, "[REDACTED]")
+        return text
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple):
-            record.args = tuple(
-                self._pat.sub(r"\1[REDACTED]", a) if isinstance(a, str) else a
-                for a in record.args
-            )
+            record.args = tuple(self._clean(a) if isinstance(a, str) else a for a in record.args)
         if isinstance(record.msg, str):
-            record.msg = self._pat.sub(r"\1[REDACTED]", record.msg)
+            record.msg = self._clean(record.msg)
         return True
+
+
+async def _serve_both() -> None:
+    """The main and the private listener in one process; when one stops, both do."""
+    import uvicorn
+
+    servers = [uvicorn.Server(uvicorn.Config(served, host="0.0.0.0", port=port))
+               for served, port in ((app, PORT), (private_app, PRIVATE_PORT))]
+    running = [asyncio.ensure_future(server.serve()) for server in servers]
+    await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+    for server in servers:
+        server.should_exit = True
+    await asyncio.gather(*running)
 
 
 if __name__ == "__main__":
@@ -3773,4 +4062,7 @@ if __name__ == "__main__":
     for _name in ("uvicorn.access", "uvicorn.error"):
         logging.getLogger(_name).addFilter(RedactToken())
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "3000")))
+    if private_app is None:
+        uvicorn.run(app, host="0.0.0.0", port=PORT)
+    else:
+        asyncio.run(_serve_both())

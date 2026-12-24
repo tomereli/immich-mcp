@@ -15,13 +15,16 @@ Every check prints one line, `ok   <name>` or `FAIL <name>: <why>`:
   read            one read call - immich_list_albums - answers from the real
                   library: no error, JSON with a list of albums
   wrong token     cross-fire: a wrong token, and no token, are refused (401)
+  caller token    every token in MCP_CALLER_TOKENS is refused here too (401):
+                  it belongs to the private listener. Not asked when none is set
 
 It only reads. Nothing here uploads, edits or removes anything in the
-library, and the token is never printed.
+library, and no token is ever printed.
 
-Where it asks: IMMICH_MCP_URL (e.g. http://127.0.0.1:3002), else the host
-port of the container IMMICH_MCP_CONTAINER (immich_mcp_live) publishes. The
+Where it asks: IMMICH_MCP_URL (e.g. http://127.0.0.1:3002), else the main
+port the container IMMICH_MCP_CONTAINER (immich_mcp_live) publishes. The
 token: IMMICH_MCP_BEARER_TOKEN, else that container's own MCP_BEARER_TOKEN.
+The caller tokens: IMMICH_MCP_CALLER_TOKENS, else its MCP_CALLER_TOKENS.
 
 Exit codes: 0 every check green; 1 a check is red; 3 the checks could not
 run (no token to ask with, docker cannot say where the server is) - which is
@@ -41,6 +44,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import container as container_info  # noqa: E402
 import tree_tools  # noqa: E402
 
 CONTAINER = os.environ.get("IMMICH_MCP_CONTAINER", "immich_mcp_live")
@@ -70,22 +74,12 @@ def _docker_inspect(container: str) -> dict:
         raise CannotRun("docker's answer about %s did not parse: %s" % (container, exc))
 
 
-def container_env(info: dict) -> dict:
-    env = {}
-    for item in (info.get("Config") or {}).get("Env") or []:
-        key, _, value = item.partition("=")
-        env[key] = value
-    return env
-
-
 def container_url(info: dict) -> str:
-    """The first host port the container publishes, on loopback."""
-    for bindings in ((info.get("HostConfig") or {}).get("PortBindings") or {}).values():
-        for binding in bindings or []:
-            port = binding.get("HostPort")
-            if port:
-                return "http://127.0.0.1:%s" % port
-    raise CannotRun("the container publishes no port to ask")
+    """The host port of the container's main listener, on loopback."""
+    port = container_info.main_port(info)
+    if not port:
+        raise CannotRun("the container does not publish its main port")
+    return "http://127.0.0.1:%s" % port
 
 
 def where_and_how(environ=None, inspect=None) -> tuple[str, str]:
@@ -98,10 +92,21 @@ def where_and_how(environ=None, inspect=None) -> tuple[str, str]:
         return url, token
     info = inspect(CONTAINER)
     url = url or container_url(info)
-    token = token or container_env(info).get("MCP_BEARER_TOKEN", "")
+    token = token or container_info.env(info).get("MCP_BEARER_TOKEN", "")
     if not token:
         raise CannotRun("no bearer token: neither IMMICH_MCP_BEARER_TOKEN nor the container's own")
     return url, token
+
+
+def caller_tokens(environ=None, inspect=None) -> dict[str, str]:
+    """{caller: token}, as the server reads MCP_CALLER_TOKENS."""
+    environ = os.environ if environ is None else environ
+    setting = environ.get("IMMICH_MCP_CALLER_TOKENS")
+    if setting is None:
+        info = (inspect or _docker_inspect)(CONTAINER)
+        setting = container_info.env(info).get("MCP_CALLER_TOKENS", "")
+    pairs = (entry.partition("=") for entry in setting.split(","))
+    return {name.strip(): token.strip() for name, _, token in pairs if token.strip()}
 
 
 # ------------------------------------------------------------------ asking
@@ -205,7 +210,7 @@ def _first_text(result: dict) -> str:
     return ""
 
 
-def run(server: Server, sha: str, say=print) -> int:
+def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = None) -> int:
     failed = 0
 
     def report(name: str, why: str) -> None:
@@ -239,17 +244,23 @@ def run(server: Server, sha: str, say=print) -> int:
     except (OSError, ValueError, RuntimeError) as exc:
         report("read", str(exc)[:300])
 
-    refused = []
-    for label, token in (("a wrong token", WRONG_TOKEN), ("no token", None)):
-        try:
-            code, _, _ = server.post({"jsonrpc": "2.0", "id": 0, "method": "tools/list",
-                                      "params": {}}, token)
-        except OSError as exc:
-            refused.append("%s was not answered: %s" % (label, exc))
-            continue
-        if code != 401:
-            refused.append("%s got HTTP %d, not 401" % (label, code))
-    report("wrong token", "; ".join(refused))
+    def not_refused(tokens: dict) -> str:
+        said = []
+        for label, token in tokens.items():
+            try:
+                code, _, _ = server.post({"jsonrpc": "2.0", "id": 0, "method": "tools/list",
+                                          "params": {}}, token)
+            except (OSError, ValueError) as exc:
+                # The type alone: http.client quotes a header it will not send.
+                said.append("%s was not answered: %s" % (label, type(exc).__name__))
+                continue
+            if code != 401:
+                said.append("%s got HTTP %d, not 401" % (label, code))
+        return "; ".join(said)
+
+    report("wrong token", not_refused({"a wrong token": WRONG_TOKEN, "no token": None}))
+    if callers:
+        report("caller token", not_refused(callers))
 
     say("%s: %d check(s) failed" % ("red" if failed else "green", failed) if failed
         else "green: the running server is %s" % sha[:12])
@@ -269,7 +280,12 @@ def main(argv=None) -> int:
     except CannotRun as exc:
         print("did not run: %s" % exc)
         return BUSY
-    return run(Server(base, token), args.expect_sha)
+    try:
+        callers = caller_tokens()
+    except CannotRun as exc:
+        print("caller token not asked: %s" % exc)
+        callers = {}
+    return run(Server(base, token), args.expect_sha, callers=callers)
 
 
 if __name__ == "__main__":

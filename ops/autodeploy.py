@@ -14,7 +14,7 @@ The order is the design:
 
 **What it touches is read off the running container**, IMMICH_MCP_CONTAINER
 (immich_mcp_live): its compose project, working directory, files, service,
-image and published port, from the labels compose put on it. The image is
+image and main published port, from the labels compose put on it. The image is
 built from this checkout's server/ with BUILD_SHA set, under the name that
 service runs, and the service is recreated with `up -d --no-deps --no-build
 <service>`: one container, never immich-server, its database or anything
@@ -65,6 +65,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import container as container_info  # noqa: E402
 import deploy_lock  # noqa: E402
 import github_checks  # noqa: E402
 
@@ -147,12 +148,9 @@ def service_of(container: str = CONTAINER) -> dict:
         raise NoContainer("%s was not started by docker compose: no project to recreate it in"
                           % container)
     image = (info.get("Config") or {}).get("Image") or ""
-    port = ""
-    for bindings in ((info.get("HostConfig") or {}).get("PortBindings") or {}).values():
-        for binding in bindings or []:
-            port = port or binding.get("HostPort") or ""
+    port = container_info.main_port(info)
     if not port:
-        raise NoContainer("%s publishes no port, so nothing can ask it what it runs" % container)
+        raise NoContainer("%s does not publish its main port, so nothing can ask it what it runs" % container)
     return {"container": container, "project": project, "service": service, "files": files,
             "workdir": workdir, "image": image.rsplit(":", 1)[0] if ":" in image.split("/")[-1] else image,
             "image_id": info.get("Image") or "", "url": "http://127.0.0.1:%s" % port}

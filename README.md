@@ -24,6 +24,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_whats_new` | what was uploaded to Immich since a moment (default 7 days): a summary per album (count, capture-date range, 3 sample ids), or one album's new assets paged with `album_id` (`none` for those in no album) | read |
 | `immich_list_unfiled_assets` | photos in no album yet — the inbox a phone's auto-backup fills | read |
 | `immich_get_video_frames` | still frames from a video at chosen timestamps, as images | read |
+| `immich_get_original` | the original file of a photo or video, byte for byte, by asset id or by file name; refused with its size over `MCP_VIDEO_CLIP_MAX_MB` | read |
 | `immich_get_video_transcript` | what is said in a video, one timestamped line per stretch of speech, transcribed on this machine | read |
 | `immich_list_recent_videos` | the newest videos in the library, filed or not - "the one I just uploaded" | read |
 | `music_search` | tracks in the Music folder by title, artist, album or path; with no query, the albums | read |
@@ -35,6 +36,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_sync_status` | a long sync's job: progress, result or failure; and the remembered albums | full |
 | `immich_create_album` | create an empty album | full |
 | `immich_add_to_album` | add existing assets to an album | full |
+| `immich_tag_assets` | tag existing assets by tag **name**, created if absent | full |
 | `immich_update_album` | rename an album or change its description | full |
 | `immich_remove_from_album` | take assets out of an album; they stay in the library | full |
 | `immich_delete_album` | delete an album; its photographs stay in the library | full |
@@ -174,7 +176,7 @@ docker compose up -d --build
 curl http://localhost:3000/healthz
 ```
 
-`{"ok":true,...}` means it is up. `/healthz` is deliberately the **only** unauthenticated route.
+`{"ok":true,...}` means it is up. `/healthz` is deliberately the **only** unauthenticated route, and only on the main port.
 
 To run it somewhere other than Immich's own compose project, drop `depends_on` and point `IMMICH_URL` at a reachable address.
 
@@ -197,6 +199,25 @@ Authorization: Bearer <MCP_BEARER_TOKEN>
 ```
 
 **If the connector UI will not let you set a header**, there is a fallback. Set `MCP_ALLOW_QUERY_TOKEN=1` and the server also accepts `?token=<MCP_BEARER_TOKEN>` on the URL. It is **off by default and should stay off if the header works** — tokens in query strings end up in proxy and server logs in a way headers do not. Use it only if the alternative is not shipping.
+
+### A key per caller
+
+Another agent gets a key of its own, on a second listener that is not the public one:
+
+```
+MCP_CALLER_TOKENS=agent=<long random token>,other=<another one>
+MCP_PRIVATE_PORT=3001
+```
+
+- A caller token works on `MCP_PRIVATE_PORT` only, as `Authorization: Bearer <token>`, never in the URL. The main port answers it 401, and the private port answers `MCP_BEARER_TOKEN` 401.
+- Removing one entry and recreating the container revokes that caller and no other.
+- With `MCP_CALLER_TOKENS` empty there is no second listener. A malformed entry, a repeated name or token, a missing `MCP_PRIVATE_PORT`, or one equal to `PORT` stops the server at start; the message never quotes a token.
+
+Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album` and `immich_tag_assets`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
+
+Publish the private port on loopback or a private network, not through the Funnel.
+
+`immich_tag_assets` needs an Immich API key with the `tag.create`, `tag.asset` and `asset.update` permissions. This server writes no file, but Immich itself does: it records an asset's tags in an `.xmp` sidecar next to the original.
 
 ### Why the token matters more than it looks
 

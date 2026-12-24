@@ -142,7 +142,10 @@ def immich():
 def load_server(monkeypatch):
     """load_server(mode, immich_url) -> a fresh copy of the module."""
 
-    def load(mode: str = "read", immich_url: str = "http://127.0.0.1:9", build: str = ""):
+    def load(mode: str = "read", immich_url: str = "http://127.0.0.1:9", build: str = "",
+             callers: str = "", private_port: str = "3009"):
+        monkeypatch.setenv("MCP_CALLER_TOKENS", callers)
+        monkeypatch.setenv("MCP_PRIVATE_PORT", private_port)
         monkeypatch.setenv("IMMICH_API_KEY", "test-immich-key")
         monkeypatch.setenv("MCP_BEARER_TOKEN", "test-bearer")
         monkeypatch.setenv("MCP_MODE", mode)
