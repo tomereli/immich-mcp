@@ -133,6 +133,70 @@ def test_no_token_means_the_gate_did_not_run(monkeypatch, capsys):
     assert capsys.readouterr().out.startswith("did not run: docker does not know")
 
 
+CALLER = "caller-secret-token"
+
+
+def _run_with_caller(http):
+    lines = []
+    code = verify.run(verify.Server("http://127.0.0.1:3002", TOKEN, http=http), SHA,
+                      lines.append, callers={"agent": CALLER})
+    assert CALLER not in "\n".join(lines)
+    return code, lines
+
+
+def test_a_caller_token_refused_on_the_main_port_is_green():
+    code, lines = _run_with_caller(FakeServer())
+    assert code == 0 and "ok   caller token" in lines
+
+
+def test_a_main_port_that_takes_a_caller_token_is_red():
+    code, lines = _run_with_caller(FakeServer(accept_any_token=True))
+    assert code == 1
+    assert any(l.startswith("FAIL caller token: agent got HTTP 200") for l in lines)
+
+
+def test_a_caller_token_that_cannot_be_sent_is_red_and_not_printed():
+    fake = FakeServer()
+
+    def http(method, url, body=None, headers=None, timeout=None):
+        if (headers or {}).get("Authorization") == "Bearer " + CALLER:
+            raise ValueError("Invalid header value 'Bearer %s'" % CALLER)
+        return fake(method, url, body, headers, timeout)
+
+    code, lines = _run_with_caller(http)
+    assert code == 1 and any(l.startswith("FAIL caller token: agent") for l in lines)
+
+
+def _two_ports(*env):
+    return {"Config": {"Env": list(env)}, "HostConfig": {"PortBindings": {
+        "3009/tcp": [{"HostIp": "127.0.0.1", "HostPort": "4009"}],
+        "3002/tcp": [{"HostIp": "127.0.0.1", "HostPort": "4002"}]}}}
+
+
+@pytest.mark.parametrize("env", [
+    ["PORT=3002", "MCP_PRIVATE_PORT=3009"],
+    ["PORT=3002"],
+    ["MCP_PRIVATE_PORT=3009"],
+])
+def test_the_main_port_is_asked_when_two_are_published(env):
+    assert verify.container_url(_two_ports(*env)) == "http://127.0.0.1:4002"
+
+
+def test_a_container_that_publishes_only_the_private_port_cannot_be_asked():
+    info = _two_ports("PORT=3002", "MCP_PRIVATE_PORT=3009")
+    del info["HostConfig"]["PortBindings"]["3002/tcp"]
+    with pytest.raises(verify.CannotRun):
+        verify.container_url(info)
+
+
+def test_caller_tokens_are_read_off_the_container():
+    info = {"Config": {"Env": ["MCP_CALLER_TOKENS=agent=abc=, other=def,"]}}
+    assert verify.caller_tokens({}, inspect=lambda c: info) == {"agent": "abc=", "other": "def"}
+    assert verify.caller_tokens({}, inspect=lambda c: {"Config": {"Env": []}}) == {}
+    assert verify.caller_tokens({"IMMICH_MCP_CALLER_TOKENS": "a=b"},
+                                inspect=lambda c: pytest.fail("asked docker")) == {"a": "b"}
+
+
 def test_a_container_with_no_token_means_the_gate_did_not_run():
     info = {"Config": {"Env": []},
             "HostConfig": {"PortBindings": {"3002/tcp": [{"HostPort": "3002"}]}}}

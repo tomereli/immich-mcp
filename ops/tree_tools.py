@@ -6,9 +6,11 @@ asserts the RUNNING server lists every one of them: a tool that is in the
 tree and missing from tools/list is a deploy that did not take.
 
 A tool is a function decorated with `@mcp.tool(...)`, named by the
-decorator's `name=` or else by the function. One defined at the top of the
-module is registered in every mode; one defined inside `if MCP_MODE ==
-"full":` only when the server runs in full mode.
+decorator's `name=` or else by the function, or one handed to it as
+`mcp.tool(name=...)(function)`. One registered at the top of the module is
+there in every mode; one registered inside `if MCP_MODE == "full":` only
+when the server runs in full mode. The private listener's own tools
+(`caller_mcp`) are not the main port's and are not counted.
 
 Stdlib only: verify runs outside the server's virtualenv.
 """
@@ -22,7 +24,10 @@ MODES = ("read", "full")
 
 
 def _tool_name(fn: ast.AST) -> str | None:
-    for deco in getattr(fn, "decorator_list", []):
+    decorators = getattr(fn, "decorator_list", [])
+    if isinstance(fn, ast.Expr) and isinstance(fn.value, ast.Call):
+        decorators = [fn.value.func]
+    for deco in decorators:
         call = deco if isinstance(deco, ast.Call) else None
         target = call.func if call else deco
         if not (isinstance(target, ast.Attribute) and target.attr == "tool"
@@ -31,7 +36,7 @@ def _tool_name(fn: ast.AST) -> str | None:
         for kw in (call.keywords if call else []):
             if kw.arg == "name" and isinstance(kw.value, ast.Constant):
                 return str(kw.value.value)
-        return fn.name
+        return getattr(fn, "name", None)
     return None
 
 
