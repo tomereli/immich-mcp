@@ -20,6 +20,7 @@ from PIL import Image
 from starlette.testclient import TestClient
 
 import tree_tools
+import verify
 from conftest import SERVER
 from test_clip import ASSET, _call, _ffmpeg, _probe
 
@@ -230,6 +231,64 @@ def test_a_tag_call_that_cannot_work_creates_no_tag(load_server, immich, args):
     assert immich.seen == []
 
 
+# ------------------------------------------------------------ ids that are paths
+
+NOT_IDS = ["../../memories/x", "../../assets", "../albums", ASSET + "/../x", ASSET + "\n", ""]
+
+
+@pytest.mark.parametrize("bad", NOT_IDS)
+@pytest.mark.parametrize("which", ["album_id", "asset_ids"])
+def test_adding_to_an_album_takes_ids_only(load_server, immich, which, bad):
+    module = load_server("full", immich_url=immich.url, callers=CALLERS)
+    args = {"album_id": SECOND, "asset_ids": [ASSET]}
+    args[which] = bad if which == "album_id" else [ASSET, bad]
+
+    said = _as_caller(module, "immich_add_to_album", args)
+
+    assert immich.seen == []
+    assert "is not an %s id" % which.split("_")[0] in said[0]["text"]
+
+
+def test_adding_to_an_album_sends_the_ids_it_was_given(load_server, immich):
+    path = "/api/albums/%s/assets" % SECOND
+    immich.puts[path] = lambda body: [{"id": ASSET, "success": True}]
+    module = load_server("read", immich_url=immich.url, callers=CALLERS)
+
+    said = _as_caller(module, "immich_add_to_album", {"album_id": SECOND, "asset_ids": [ASSET]})
+
+    assert json.loads(said[0]["text"]) == [{"id": ASSET, "success": True}]
+    assert immich.put == [(path, {"ids": [ASSET]})]
+
+
+@pytest.mark.parametrize("bad", NOT_IDS)
+@pytest.mark.parametrize("tool, more", [
+    ("immich_get_image", {}),
+    ("immich_get_asset_metadata", {}),
+    ("immich_get_video_frames", {"count": 1}),
+    ("immich_get_video_clip", {}),
+    ("immich_get_video_transcript", {}),
+])
+def test_a_tool_that_reads_one_asset_takes_an_id_only(load_server, immich, tool, more, bad):
+    module = load_server("read", immich_url=immich.url, callers=CALLERS)
+    said = _as_caller(module, tool, {"asset_id": bad, **more})
+    assert immich.seen == []
+    assert "is not an asset id" in said[0]["text"]
+
+
+@pytest.mark.parametrize("bad", NOT_IDS[:-1])
+@pytest.mark.parametrize("tool, more", [
+    ("immich_upload_image", {"image_base64": "eA==", "filename": "x.jpg"}),
+    ("immich_update_album", {"name": "x"}),
+    ("immich_remove_from_album", {"asset_ids": [ASSET]}),
+    ("immich_delete_album", {}),
+])
+def test_the_main_ports_album_tools_take_an_id_only(load_server, immich, tool, more, bad):
+    module = load_server("full", immich_url=immich.url)
+    said = _call(module, tool, {"album_id": bad, **more})
+    assert immich.seen == []
+    assert "is not an album id" in said[0].text
+
+
 # ------------------------------------------------------------------ originals
 
 def _photo(tmp_path, size=3000):
@@ -291,7 +350,8 @@ def test_an_original_over_the_cap_is_refused_with_its_size(load_server, immich, 
 
 
 @pytest.mark.parametrize("args", [
-    {}, {"asset_id": ASSET, "filename": "IMG_1.HEIC"}, {"asset_id": "../api-keys?x="}])
+    {}, {"asset_id": ASSET, "filename": "IMG_1.HEIC"}, {"asset_id": "../api-keys?x="},
+    {"asset_id": "../../memories/x"}, {"asset_id": "../../assets"}])
 def test_an_original_needs_one_real_name(load_server, immich, args):
     module = load_server("read", immich_url=immich.url)
     said = _call(module, "immich_get_original", args)
@@ -339,6 +399,12 @@ def test_the_process_opens_the_second_port_only_for_callers(tmp_path, callers):
             if callers:
                 assert ask(private, "agent-secret") == 200
                 assert ask(private, "test-bearer") == 401
+                listener = "http://127.0.0.1:%d" % private
+                keys = {"agent": "agent-secret", "other": "other-secret"}
+                door = verify.Server(listener, "test-bearer")
+                assert verify.check_answers(door, keys, 200) == ""
+                assert verify.check_answers(door, {"the main token": "test-bearer"}, 401) == ""
+                assert verify.check_no_trash(listener, keys, door.http) == ""
             else:
                 with pytest.raises(httpx.ConnectError):
                     ask(private, "agent-secret")
