@@ -25,6 +25,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sys
 from pathlib import Path, PureWindowsPath
@@ -82,9 +83,14 @@ def with_callers(text: str, callers: dict[str, str]) -> str:
 
 
 def _write(path: Path, data: bytes) -> None:
+    """All of it or none, and readable by whoever could read it before."""
     part = path.with_name(path.name + ".part")
     try:
+        part.unlink(missing_ok=True)
+        part.touch(mode=0o600)
         part.write_bytes(data)
+        if path.exists():
+            shutil.copymode(path, part)
         os.replace(part, path)
     finally:
         part.unlink(missing_ok=True)
@@ -141,6 +147,16 @@ def _apply(repo: Path, svc: dict, env_file: Path, old: bytes, callers: dict[str,
     compose = Path(svc["workdir"]) / COMPOSE_FILE
     others = [f for f in svc["files"] if PureWindowsPath(f).name != COMPOSE_FILE]
     new = with_callers(old.decode("utf-8"), callers).encode("utf-8")
+    had_compose = compose.exists()
+
+    def put_back() -> str:
+        """The .env first, so that nothing later can start with the new one."""
+        _write(env_file, old)
+        back = _recreate(svc, sha)
+        if not had_compose:
+            compose.unlink(missing_ok=True)
+        return back
+
     if callers:
         _write(compose, override(svc["service"]).encode("utf-8"))
     wanted = dict(svc, files=others + ([str(compose)] if callers else []))
@@ -151,12 +167,11 @@ def _apply(repo: Path, svc: dict, env_file: Path, old: bytes, callers: dict[str,
             checked = autodeploy.verify(repo, svc, sha)
             why = "" if checked["ok"] else "verify: " + ("; ".join(checked["failed"])
                                                          or checked["said"])
-    except BaseException:
-        _write(env_file, old)
+    except BaseException:  # Ctrl+C too: the new container must not stay up
+        put_back()
         raise
     if why:
-        _write(env_file, old)
-        back = _recreate(svc, sha)
+        back = put_back()
         raise Refused("%s. The old settings are back%s" % (
             why, ", and the server did not come back: " + back if back else " and running"))
     return checked["said"]
@@ -183,8 +198,9 @@ def change(repo: Path, svc: dict, env_file: Path, verb: str, name: str, digest: 
     old = env_file.read_bytes()
     callers = read_callers(old.decode("utf-8"))
     if verb == "add":
+        digest = digest.lower()  # Get-FileHash prints capitals
         if not _SHA256.fullmatch(digest):
-            raise Refused("--sha256 takes the 64 small hex digits of a SHA-256")
+            raise Refused("--sha256 takes the 64 hex digits of a SHA-256")
         if name in callers:
             raise Refused("%s already has a key; revoke it first" % name)
         if "sha256:" + digest in callers.values():

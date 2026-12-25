@@ -149,11 +149,42 @@ def test_what_does_not_come_up_green_is_put_back(machine, capsys, up, verify, wh
     assert _env(machine) == ENV
     assert "3103/tcp" not in machine.ports
     assert len(machine.ups) == 2
+    assert not (machine.folder / caller_key.COMPOSE_FILE).exists()
+
+
+@pytest.mark.parametrize("breaks", ["verify", "wait_for"])
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("x", 1), KeyboardInterrupt()])
+def test_an_interrupted_change_brings_the_old_container_back(machine, monkeypatch, breaks, error):
+    real, calls = getattr(autodeploy, breaks), []
+
+    def once(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(autodeploy, breaks, once)
+    with pytest.raises(type(error)):
+        caller_key.main(["add", "agent", "--sha256", HEX])
+    assert _env(machine) == ENV
+    assert len(machine.ups) == 2
+    assert "3103/tcp" not in machine.ports and "MCP_CALLER_TOKENS" not in machine.env
+
+
+def test_a_hash_in_capitals_is_the_same_key(machine):
+    assert caller_key.main(["add", "agent", "--sha256", HEX.upper()]) == 0
+    assert _callers(machine)["agent"] == "sha256:" + HEX
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_the_env_stays_as_private_as_it_was(machine):
+    (machine.folder / ".env").chmod(0o600)
+    caller_key.main(["add", "agent", "--sha256", HEX])
+    assert (machine.folder / ".env").stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize("args", [
     ["add", "agent", "--sha256", HEX[:-1]],
-    ["add", "agent", "--sha256", HEX.upper()],
     ["add", "Agent", "--sha256", HEX],
     ["add", "a=b,c", "--sha256", HEX],
     ["add", "verify", "--sha256", HEX],
