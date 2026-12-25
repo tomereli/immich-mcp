@@ -33,6 +33,8 @@
       # immich_sync_google_album remembers the albums it synced here, on the
       # /models volume, so a call without a url can re-sync them all.
       # GOOGLE_SYNC_STATE: /models/google-albums.json
+      # What was seen in each photo (immich_catalog_*), on the same volume.
+      # CATALOG_DB: /models/catalog.sqlite
     volumes:
       - ./immich-mcp-models:/models
       - ${MUSIC_FOLDER:-./music}:/music:ro

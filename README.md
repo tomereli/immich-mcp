@@ -22,6 +22,9 @@ you: "has the hoya put out new growth since June?"
 | `immich_get_asset_metadata` | date, dimensions, size, camera, favourite, people, album membership — plus duration/fps/rotation for video | read |
 | `immich_search` | the whole library by what is in the picture (CLIP), country, state, city, person or several people together, favourite, date range, album and type, combined, leaving out the albums it is told to exclude; each entry with its place | read |
 | `immich_list_people` | the people named in Immich, for `immich_search`, and how many face groups have no name yet | read |
+| `immich_catalog_find` | the photos and video moments to use, best first, by place, activity, kind, person, day, words or what their owner loved; with no arguments, the overview of what there is | read |
+| `immich_catalog_todo` | what nobody has looked at yet in a date range or album, with one picture of up to 24 of them | read |
+| `immich_contact_sheet` | up to 24 photos as one numbered image | read |
 | `immich_whats_new` | what was uploaded to Immich since a moment (default 7 days): a summary per album (count, capture-date range, 3 sample ids), or one album's new assets paged with `album_id` (`none` for those in no album) | read |
 | `immich_list_unfiled_assets` | photos in no album yet — the inbox a phone's auto-backup fills | read |
 | `immich_get_video_frames` | still frames from a video at chosen timestamps, as images | read |
@@ -38,6 +41,8 @@ you: "has the hoya put out new growth since June?"
 | `immich_create_album` | create an empty album | full |
 | `immich_add_to_album` | add existing assets to an album | full |
 | `immich_tag_assets` | tag existing assets by tag **name**, created if absent | full |
+| `immich_catalog_pick` | mark the photos their owner chose, in the catalog | full |
+| `immich_catalog_write` | record what was seen in photos and videos, in the catalog | full |
 | `immich_update_album` | rename an album or change its description | full |
 | `immich_remove_from_album` | take assets out of an album; they stay in the library | full |
 | `immich_delete_album` | delete an album; its photographs stay in the library | full |
@@ -82,6 +87,26 @@ Roughly 13× smaller and universally decodable, with no image format work done a
 The visible consequence is that `max_dimension` is **capped at 1440**. That is not a limitation worth removing — going above it would mean decoding HEIC to gain detail nobody needs.
 
 One subtlety that is easy to get wrong: return the mimeType that matches the **bytes you actually send**, not the asset's original mimeType. A JPEG labelled `image/heic` fails to render and looks like a server bug.
+
+---
+
+## The catalog: look once, find for free
+
+`immich_search` ranks the whole library against a phrase and rejects nothing: ask it for tasty food in an album of 18 and all 18 come back, at a couple of hundred tokens each, with no word on which shot is the good one or where in a clip the moment is. So a model ends up looking at everything again for every question.
+
+The catalog keeps what a model saw the first time: place, spot, activity, kinds, people, one sentence, a quality from 1 to 5, the best of each run of near-identical shots, and in a video the seconds worth cutting.
+
+```
+fill:  immich_catalog_todo(taken_after=...)   -> 24 new items and one contact sheet
+       immich_get_video_frames                -> for the videos among them
+       immich_catalog_write(entries=[...])    -> again, until left is 0
+use:   immich_catalog_find()                  -> the places, activities and kinds there are
+       immich_catalog_find(place="...", kinds=["glacier"], min_quality=4, type="video")
+```
+
+It is one SQLite file, `CATALOG_DB` (default `/models/catalog.sqlite`, on the same volume as the transcription model). **Nothing in it is written to Immich**: tags and descriptions there go into a sidecar beside the original, which a read-only external library cannot take.
+
+An item is known by its asset id and by its file name with its capture second or its size. That second key is what survives moving an upload to an external library, where the same file gets a new asset id and a checksum of its *path*: a row whose asset is gone finds the mounted copy by itself, and a file listed twice is asked about once.
 
 ---
 
@@ -215,7 +240,7 @@ MCP_PRIVATE_PORT=3001
 - `agent=sha256:<64 hex digits>` holds the SHA-256 of a token instead of the token. The caller makes a long random token, keeps it, and sends only the hash, so the token never travels. The hash itself opens nothing.
 - With `MCP_CALLER_TOKENS` empty there is no second listener. A malformed entry, a repeated name or token, a missing `MCP_PRIVATE_PORT`, or one equal to `PORT` stops the server at start; the message never quotes a token.
 
-Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album` and `immich_tag_assets`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
+Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets` and `immich_catalog_pick`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
 
 Publish the private port on loopback or a private network, not through the Funnel.
 
