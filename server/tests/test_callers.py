@@ -27,8 +27,9 @@ from test_clip import ASSET, _call, _ffmpeg, _probe
 
 CALLERS = "agent=agent-secret,other=other-secret"
 ADDED = {"immich_create_album", "immich_add_to_album", "immich_tag_assets",
-         "immich_picker_page", "immich_catalog_pick"}
-REFUSED = {"immich_upload_image", "immich_trash_assets", "immich_restore_assets",
+         "immich_picker_page", "immich_catalog_pick", "immich_upload_file",
+         "immich_move_file", "immich_delete_file", "immich_trash_assets"}
+REFUSED = {"immich_upload_image", "immich_restore_assets",
            "immich_update_album", "immich_delete_album", "immich_remove_from_album",
            "immich_sync_google_album", "immich_sync_status", "immich_catalog_write"}
 SECOND = "22222222-2222-3333-4444-555555555555"
@@ -137,7 +138,7 @@ def test_no_token_reaches_a_log_line(load_server):
 # ------------------------------------------------------------ what they may call
 
 @pytest.mark.parametrize("mode", ["read", "full"])
-def test_a_caller_is_offered_the_read_tools_and_the_five_that_add(load_server, mode):
+def test_a_caller_is_offered_the_read_tools_and_its_own(load_server, mode):
     module = load_server(mode, callers=CALLERS)
     with TestClient(module.private_app) as client:
         tools = _rpc(client, "agent-secret").json()["result"]["tools"]
@@ -426,7 +427,7 @@ def test_the_process_opens_the_second_port_only_for_callers(tmp_path, callers):
                 door = verify.Server(listener, "test-bearer")
                 assert verify.check_answers(door, keys, 200) == ""
                 assert verify.check_answers(door, {"the main token": "test-bearer"}, 401) == ""
-                assert verify.check_no_trash(listener, keys, door.http) == ""
+                assert verify.check_not_offered(listener, keys, door.http) == ""
             else:
                 with pytest.raises(httpx.ConnectError):
                     ask(private, "agent-secret")

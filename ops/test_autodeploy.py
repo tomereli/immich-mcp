@@ -326,3 +326,55 @@ def test_no_aisdlc_code_is_vendored_here():
     for f in ops.glob("*.py"):
         if f.name != Path(__file__).name:
             assert "AISDLC_SUITE_LOCK" not in f.read_text(encoding="utf-8"), f.name
+
+
+# --------------------------------------------------------- the folders it is given
+
+@pytest.fixture
+def pc(tmp_path, monkeypatch):
+    videos, icloud = tmp_path / "Vid$eos", tmp_path / "iCloud Photos"
+    videos.mkdir()
+    monkeypatch.setattr(autodeploy, "MOUNTS", {"FILE_ROOTS": (str(videos), "/videos"),
+                                               "ICLOUD_DIR": (str(icloud), "/icloud")})
+    return videos, icloud
+
+
+def test_the_folders_are_mounted_read_and_write(machine, tmp_path, pc):
+    videos, icloud = pc
+    icloud.mkdir()
+    code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
+    assert code == 0, out
+    said = autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    for setting, source, inside in (("FILE_ROOTS", str(videos).replace("$", "$$"), "/videos"),
+                                    ("ICLOUD_DIR", str(icloud), "/icloud")):
+        assert "%s: %s" % (setting, json.dumps(source + "=" + inside)) in said
+        assert "source: %s\n        target: %s" % (json.dumps(source), json.dumps(inside)) in said
+    assert "read_only" not in said
+    assert out["folders"] == {str(videos): "mounted", str(icloud): "mounted"}
+
+
+def test_a_folder_that_is_not_here_is_not_mounted_and_the_deploy_says_so(machine, tmp_path, pc):
+    videos, icloud = pc
+    code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
+    assert code == 0, out
+    assert "ICLOUD_DIR" not in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert "not mounted" in out["folders"][str(icloud)]
+    videos.rmdir()
+    autodeploy.write_limits("x")
+    assert "volumes" not in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+
+
+def test_a_mount_docker_refuses_does_not_stop_the_way_back(machine, tmp_path, monkeypatch, pc):
+    run = machine.run
+
+    def refuses_the_mount(args, **kw):
+        if [str(a) for a in args[:2]] == ["docker", "compose"] \
+                and "volumes" in autodeploy.LIMITS_FILE.read_text(encoding="utf-8"):
+            machine.calls.append([str(a) for a in args])
+            return machine.done(args, code=1, err="mount denied")
+        return run(args, **kw)
+
+    monkeypatch.setattr(autodeploy, "_run", refuses_the_mount)
+    code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
+    assert code == 1 and "did not start" in out["summary"]
+    assert machine.running == OLD and out["live"] == OLD

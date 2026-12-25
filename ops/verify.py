@@ -22,8 +22,8 @@ and on the private listener, when MCP_CALLER_TOKENS is set:
 
   private port        every caller token is accepted (200)
   private main token  the main token is refused (401)
-  private trash       immich_trash_assets, called by name with no asset, is
-                      an unknown tool
+  private album       immich_delete_album, called by name with no album, is
+                      an unknown tool: a caller has what is its own and no more
   private digest      a sha256: entry is not itself a token (401)
 
 A caller whose token is there only as sha256:HEX is not asked with: this
@@ -255,14 +255,14 @@ def check_answers(server: Server, tokens: dict, want: int) -> str:
     return "; ".join(said)
 
 
-def check_no_trash(base: str, callers: dict[str, str], http) -> str:
-    """"" when no caller finds immich_trash_assets. Called with no asset, so a
-    server that has the tool trashes nothing."""
+def check_not_offered(base: str, callers: dict[str, str], http) -> str:
+    """"" when no caller finds immich_delete_album, a tool of the main port only.
+    Called with no album, so a server that has the tool deletes nothing."""
     said = []
     for label, token in callers.items():
         try:
             result = Server(base, token, http=http).rpc(
-                "tools/call", {"name": "immich_trash_assets", "arguments": {"asset_ids": []}})
+                "tools/call", {"name": "immich_delete_album", "arguments": {"album_id": ""}})
             text = _first_text(result) if result.get("isError") else "the call went through"
         except RuntimeError as exc:
             text = str(exc)
@@ -321,7 +321,7 @@ def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = No
         report("private main token",
                check_answers(private, {"the main token": server.token}, 401))
         if callers:
-            report("private trash", check_no_trash(private_url, callers, server.http))
+            report("private album", check_not_offered(private_url, callers, server.http))
         if digests:
             report("private digest", check_answers(private, digests, 401))
     elif keyed and not failed:

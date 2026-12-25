@@ -7,8 +7,9 @@ resized and JPEG-encoded, never as links.
 
 Capability is set by MCP_MODE on this server rather than by the Immich API key: the
 key is local and never leaves the machine, while this endpoint is the exposed one.
-MCP_MODE=read registers only read tools; MCP_MODE=full adds upload, album, tag and catalog tools.
-Neither mode registers anything that deletes.
+MCP_MODE=read registers only read tools; MCP_MODE=full adds upload, album, tag, catalog and file
+tools. An Immich asset goes to Immich's trash at most. The one thing deleted for good is a media
+file in a folder FILE_ROOTS names, or one an upload put in ICLOUD_DIR, by immich_delete_file.
 
 MCP_CALLER_TOKENS gives other callers a key each, on a second listener of their own
 (MCP_PRIVATE_PORT) with fewer tools and smaller renditions.
@@ -53,6 +54,8 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 import catalog
+import folders
+import ledger
 
 # --------------------------------------------------------------------------- config
 
@@ -69,8 +72,8 @@ HTTP_TIMEOUT = 30.0
 # so this is where "what may it do" belongs.
 #   read  - list/inspect/fetch only. Write tools are never registered.
 #   full  - adds upload, album creation, adding assets to albums, tagging, and
-#           writing to the catalog.
-# Nothing in either mode can delete. That is deliberate and not configurable.
+#           writing to the catalog, and the files under FILE_ROOTS.
+# Neither mode can erase an Immich asset. That is deliberate and not configurable.
 MCP_MODE = os.environ.get("MCP_MODE", "read").strip().lower()
 if MCP_MODE not in ("read", "full"):
     raise SystemExit(f"MCP_MODE must be 'read' or 'full', got {MCP_MODE!r}")
@@ -80,6 +83,30 @@ if MCP_MODE not in ("read", "full"):
 # deploy whose running server does not name the commit it was given. An image
 # built by hand says "dev", which is no commit at all.
 BUILD_SHA = os.environ.get("IMMICH_MCP_BUILD_SHA", "").strip() or "dev"
+
+# The folders immich_upload_file, immich_move_file and immich_delete_file work in, as
+# "HOST=/container;HOST=/container". Set here and never by a caller. Empty: none.
+# ICLOUD_DIR is written the same way: the one folder iCloud for Windows sends to iCloud
+# Photos. Uploads are copied into it, and only what the ledger says was copied may leave.
+def _folders(setting: str) -> folders.Folders:
+    try:
+        return folders.Folders(folders.parse(os.environ.get(setting, "")))
+    except ValueError as exc:
+        raise SystemExit(f"{setting}: {exc}. Write C:/Users/me/Videos=/videos, with ; between "
+                         "two folders.")
+
+
+FOLDERS, ICLOUD = _folders("FILE_ROOTS"), _folders("ICLOUD_DIR")
+if len(ICLOUD.roots) > 1:
+    raise SystemExit("ICLOUD_DIR names more than one folder.")
+if any(folders.overlap(root, cloud) for root in FOLDERS.roots for cloud in ICLOUD.roots):
+    raise SystemExit("FILE_ROOTS and ICLOUD_DIR overlap, so his own photos could be deleted.")
+EVERY_FOLDER = folders.Folders(ICLOUD.roots + FOLDERS.roots)
+UPLOAD_LEDGER = ledger.Ledger(os.environ.get("UPLOAD_LEDGER", "").strip() or "/models/uploads.sqlite")
+
+# Where a person opens Immich, for the links that are handed out. Empty: the external
+# domain set in Immich, else my.immich.app, Immich's own redirect to a person's server.
+IMMICH_WEB_URL = os.environ.get("IMMICH_WEB_URL", "").strip().rstrip("/")
 
 # Names the host in the "Immich is unreachable" message. A self-hosted library is
 # usually down because the machine under it is off, and an agent that can name that
@@ -176,6 +203,9 @@ mcp = FastMCP("immich_mcp", **_TRANSPORT)
 CALLER_LONG_EDGE = 1600
 CALLER_CLIP_P = 720
 _for_a_caller: contextvars.ContextVar[bool] = contextvars.ContextVar("for_a_caller", default=False)
+# Whose key the call came in with, for the ledger.
+MAIN_PORT = "main port"
+_caller_name: contextvars.ContextVar[str] = contextvars.ContextVar("caller_name", default=MAIN_PORT)
 
 
 def _capped(asked: int, most: int) -> int:
@@ -219,7 +249,7 @@ async def _post_json(path: str, payload: Dict[str, Any]) -> Any:
 
 def _error(exc: Exception) -> str:
     """One place that turns exceptions into something an agent can act on."""
-    if isinstance(exc, SearchRefused):
+    if isinstance(exc, (SearchRefused, folders.Refused)):
         return str(exc)
     if isinstance(exc, ImmichDown):
         where = (
@@ -3559,7 +3589,8 @@ async def immich_catalog_todo(
 # exist there at all - they are absent from tools/list, so there is nothing for a client
 # to talk itself into.
 #
-# One rule holds across everything below: NOTHING HERE DESTROYS A PHOTOGRAPH.
+# One rule holds across everything below: NOTHING HERE DESTROYS AN ASSET IN IMMICH.
+# immich_delete_file does delete a file for good, only in a folder FILE_ROOTS names.
 #
 #   immich_delete_album      removes the album, never its contents (Immich's own
 #                            behaviour - assets outlive the albums that held them)
@@ -3574,8 +3605,10 @@ async def immich_catalog_todo(
 # to undo, not a photograph. Emptying the trash is done in Immich's own UI, by a human.
 
 # What a caller token (MCP_CALLER_TOKENS) reaches on the private listener, whatever
-# MCP_MODE says: every read tool registered above, held to the caller's caps, three tools
-# that only add, the page to pick photos on, and the pick itself, kept in the catalog. A tool registered on `mcp` below this line is not a caller's.
+# MCP_MODE says: every read tool registered above, held to the caller's caps, and what is
+# registered on `caller_mcp` below: the tools that add, the page to pick photos on and the
+# pick itself, the files under FILE_ROOTS, and the move to Immich's trash. A tool
+# registered on `mcp` below this line is not a caller's.
 
 # The argument that sets the size, per tool, and the most a caller may ask of it.
 CALLER_CAPS = {"immich_get_image": ("max_dimension", CALLER_LONG_EDGE),
@@ -3837,9 +3870,366 @@ async def immich_catalog_pick(
         return _error(exc)
 
 
+# --------------------------------------------------------------------- files on this machine
+# A finished video is already on the PC. These read it from there, so its bytes never pass
+# through a model. folders.py holds every path to the folders FILE_ROOTS names.
+
+UPLOAD_BUDGET_SECONDS = 200.0  # under the client's 230 s timeout
+UPLOAD_MAX_FILES = 100
+ICLOUD_SAYS = ("Copied into the iCloud Photos folder on the PC. An album cannot be set there. "
+               "Only the copy is confirmed, not that it reached the phone.")
+
+
+class UploadTo(str, Enum):
+    IMMICH = "immich"
+    ICLOUD = "icloud"
+    BOTH = "both"
+
+
+class UploadKind(str, Enum):
+    DRAFT = "draft"
+    FINAL = "final"
+
+
+async def _web_base() -> str:
+    if IMMICH_WEB_URL:
+        return IMMICH_WEB_URL
+    try:
+        domain = (await _get_json("/api/server/config")).get("externalDomain") or ""
+    except (ImmichDown, httpx.HTTPError, ValueError):
+        domain = ""
+    return domain.strip().rstrip("/") or "https://my.immich.app"
+
+
+async def _store_file(real: str, name: str, sha1: str, taken_at: Optional[str]) -> Dict[str, Any]:
+    """Upload one file, unless Immich already holds its bytes."""
+    check = await _post_json("/api/assets/bulk-upload-check", {"assets": [
+        {"id": name, "checksum": sha1}]})
+    held = (check.get("results") or [{}])[0]
+    if held.get("action") == "reject" and held.get("assetId"):
+        return {"asset_id": held["assetId"], "status": "duplicate",
+                **({"in_trash": True} if held.get("isTrashed") else {})}
+    stat = os.stat(real)
+    changed = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
+    made = await _immich_post_file(real, name, folders.MEDIA[folders.ending(name)], {
+        "deviceId": "claude-mcp",
+        "deviceAssetId": f"claude-mcp-{name}-{stat.st_size}-{stat.st_mtime_ns}",
+        "fileCreatedAt": taken_at or changed, "fileModifiedAt": taken_at or changed})
+    return {"asset_id": made.get("id"), "status": made.get("status")}
+
+
+def _copy_to_icloud(real: str, name: str, sha1: str) -> Dict[str, Any]:
+    """Copy one file into the iCloud folder, unless the same bytes are there by that name."""
+    target = ICLOUD.target(folders.beside(ICLOUD.roots[0], name))
+    if os.path.isfile(target.real):
+        if (os.path.getsize(target.real) != os.path.getsize(real)
+                or folders.sha1_of(target.real) != sha1):
+            raise folders.Refused(f"{target.shown} is another file by that name, and it was left "
+                                  "alone. Give filename to use another one.")
+        return {"path": target.shown, "status": "duplicate"}
+    folders.copy(real, target)
+    return {"path": target.shown, "status": "created"}
+
+
+async def _file_into_album(album_id: str, asset_id: str) -> None:
+    said = (await _request("PUT", f"/api/albums/{album_id}/assets",
+                           json={"ids": [asset_id]})).json()
+    for entry in said if isinstance(said, list) else []:
+        # "duplicate" is an asset that is in the album already.
+        if not entry.get("success") and entry.get("error") != "duplicate":
+            raise SearchRefused(f"Immich has the file but did not put it in the album: "
+                                f"{entry.get('error')}.")
+
+
+@caller_mcp.tool(
+    name="immich_upload_file",
+    annotations={"title": "Upload files from this machine to an Immich album",
+                 "readOnlyHint": False, "destructiveHint": False,
+                 "idempotentHint": True, "openWorldHint": True},
+)
+async def immich_upload_file(
+    path: Annotated[Optional[str], Field(
+        description="One file, by its full path on the machine that runs Immich, e.g. "
+                    "C:\\Users\\me\\Videos\\Trip\\Trailer.mp4")] = None,
+    paths: Annotated[Optional[List[str]], Field(
+        description="Or several files, by their full paths.", max_length=UPLOAD_MAX_FILES)] = None,
+    folder: Annotated[Optional[str], Field(
+        description="Or the files directly in this folder, by its full path.")] = None,
+    glob: Annotated[Optional[str], Field(
+        description="With folder: which file names, e.g. '*Story*.mp4'. Omit for every "
+                    "photo and video in it.")] = None,
+    destination: Annotated[UploadTo, Field(
+        description="immich; icloud, for the Photos app on the person's iPhone; or both.")]
+        = UploadTo.IMMICH,
+    album_name: Annotated[Optional[str], Field(
+        description="The Immich album to file them under. Matched case-insensitively; created "
+                    "if absent. Omit for no album.")] = None,
+    filename: Annotated[Optional[str], Field(
+        description="Name to store it under, for a single file. Defaults to its own.")] = None,
+    taken_at: Annotated[Optional[str], Field(
+        description="For Immich: ISO 8601 capture time, UTC unless it has an offset. Defaults to "
+                    "the time the file was last changed. A time inside the file wins.")] = None,
+    project: Annotated[Optional[str], Field(
+        description="What it was made for, e.g. masha-40. The same word every time.",
+        max_length=80)] = None,
+    kind: Annotated[UploadKind, Field(
+        description="draft for a version that a later one will replace, final for one to keep.")]
+        = UploadKind.FINAL,
+) -> str:
+    """Put photos and videos that are on this machine's disk where a person can open them.
+
+    The server reads the file itself, so nothing passes through the conversation and a
+    large video is fine. Give exactly one of path, paths or folder. Only files in the
+    folders this server is set up with, and only mp4, mov, m4v, jpg, jpeg, png and heic.
+    The file on disk is left as it is. A file that is already there comes back as
+    "duplicate"; in Immich it is put in the album too. Every upload is written down with
+    its project, its kind and who made it.
+
+    Immich: give the person the link, which opens the photo or video there.
+    iCloud: the file is copied into the PC's iCloud Photos folder. There is no album, and
+    the answer confirms the copy, not that the phone has it: say so.
+
+    Returns:
+        str: JSON {"files": [one per file: {"path": str,
+                     "asset_id": str, "status": "created"|"duplicate", "link": str,
+                     "in_trash": true only when Immich has it in its trash,
+                     "error": str when it failed,
+                     "icloud": {"path": str, "status": "created"|"duplicate"} or
+                               {"error": str}}],
+                   "album_id": str, "album_name": str, "icloud_note": str}
+             with only what the destination has, or an error string when nothing was tried.
+    """
+    try:
+        if sum(1 for given in (path, paths, folder) if given) != 1:
+            raise folders.Refused("Give exactly one of path, paths or folder.")
+        if glob and not folder:
+            raise folders.Refused("glob goes with folder.")
+        to_immich, to_icloud = destination != UploadTo.ICLOUD, destination != UploadTo.IMMICH
+        if album_name is not None and not album_name.strip():
+            raise folders.Refused("album_name is empty.")
+        if album_name and not to_immich:
+            raise folders.Refused("An album is only possible in Immich. Leave out album_name, or "
+                                  "use destination both.")
+        if to_icloud and not (ICLOUD.roots and os.path.isdir(ICLOUD.roots[0].inside)):
+            raise folders.Refused("This server has no iCloud Photos folder: ICLOUD_DIR is not set, "
+                                  "or is not a folder. Nothing was uploaded.")
+        when = None
+        if taken_at and taken_at.strip():
+            at = _parse_ts(taken_at.strip())
+            if at is None:
+                raise folders.Refused(f"taken_at {taken_at!r} is not an ISO 8601 time.")
+            when = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat()
+        named = ([path] if path else list(dict.fromkeys(paths)) if paths
+                 else FOLDERS.listing(folder, glob))
+        if not named:
+            raise folders.Refused("No file in that folder fits.")
+        if len(named) > UPLOAD_MAX_FILES:
+            raise folders.Refused(f"That is {len(named)} files; {UPLOAD_MAX_FILES} at most in one "
+                                  "call. Narrow it with glob.")
+        if filename is not None:
+            if len(named) > 1:
+                raise folders.Refused("filename is for a single file.")
+            if re.search(r"[\\/\x00-\x1f]", filename):
+                raise folders.Refused("filename is a name, not a path.")
+            folders.check_ending(filename)
+
+        results: List[Dict[str, Any]] = []
+        ready = []
+        for one in named:
+            result: Dict[str, Any] = {"path": one}
+            results.append(result)
+            try:
+                found = FOLDERS.file(one)
+                result["path"] = found.shown
+                ready.append((result, found.real))
+            except (folders.Refused, OSError) as exc:
+                result["error"] = _error(exc)
+        answer: Dict[str, Any] = {"files": results}
+        if to_icloud:
+            answer["icloud_note"] = ICLOUD_SAYS
+        base = ""
+        if ready:
+            with UPLOAD_LEDGER.open():
+                pass  # nothing is uploaded that could not be written down
+            if to_immich:
+                base = await _web_base()
+                if album_name:  # not made for files that were all refused
+                    answer["album_id"], answer["album_name"] = await _immich_album(
+                        album_name.strip(), None, None)
+
+        async def into_immich(result: Dict[str, Any], real: str, name: str, sha1: str) -> None:
+            result.update(await _store_file(real, name, sha1, when))
+            asset_id = result["asset_id"]
+            result["link"] = f"{base}/photos/{asset_id}"
+            UPLOAD_LEDGER.add("immich", asset_id, name, sha1, result["status"], project,
+                              kind.value, _caller_name.get())
+            if album_name:
+                await _file_into_album(answer["album_id"], asset_id)
+
+        async def into_icloud(result: Dict[str, Any], real: str, name: str, sha1: str) -> None:
+            result.update(await asyncio.to_thread(_copy_to_icloud, real, name, sha1))
+            UPLOAD_LEDGER.add("icloud", result["path"], name, sha1, result["status"], project,
+                              kind.value, _caller_name.get())
+
+        deadline = time.monotonic() + UPLOAD_BUDGET_SECONDS
+        for result, real in ready:
+            if time.monotonic() > deadline:
+                result["error"] = "Not started: this call ran out of time. Call again for it."
+                continue
+            try:
+                name = filename or os.path.basename(real)
+                sha1 = await asyncio.to_thread(folders.sha1_of, real)
+            except OSError as exc:
+                result["error"] = _error(exc)
+                continue
+            # One file, or one destination, must not lose the others.
+            if to_immich:
+                try:
+                    await into_immich(result, real, name, sha1)
+                except Exception as exc:  # noqa: BLE001
+                    result["error"] = _error(exc)
+            if to_icloud:
+                copied = result["icloud"] = {}
+                try:
+                    await into_icloud(copied, real, name, sha1)
+                except Exception as exc:  # noqa: BLE001
+                    copied["error"] = _error(exc)
+        return json.dumps(answer, ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+def _own_file(path: str) -> folders.Found:
+    """A file that may be moved or deleted: any under FILE_ROOTS, and in the iCloud folder
+    only one an upload put there, with the bytes it had. The rest there is the owner's."""
+    found = EVERY_FOLDER.own_file(path)
+    if found.root in ICLOUD.roots and not UPLOAD_LEDGER.ours(
+            "icloud", found.shown, folders.sha1_of(found.real)):
+        raise folders.Refused(f"{found.shown} was left alone: it is in the iCloud Photos folder "
+                              "and was not uploaded by this server, or has changed since.")
+    return found
+
+
+def _move_file(path: str, to: str) -> Dict[str, str]:
+    source, target = _own_file(path), FOLDERS.target(to)
+    folders.move(source, target)
+    if source.root in ICLOUD.roots:
+        UPLOAD_LEDGER.removed("icloud", source.shown)
+    return {"moved": source.shown, "path": target.shown}
+
+
+def _delete_file(path: str) -> Dict[str, str]:
+    found = _own_file(path)
+    os.remove(found.real)
+    said = {"deleted": found.shown}
+    if found.root in ICLOUD.roots:
+        UPLOAD_LEDGER.removed("icloud", found.shown)
+        said["note"] = ("Deleted from the PC's iCloud Photos folder. Whether it left the phone "
+                        "is not confirmed.")
+    return said
+
+
+@caller_mcp.tool(
+    name="immich_move_file",
+    annotations={"title": "Move or rename a file on this machine", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+async def immich_move_file(
+    path: Annotated[str, Field(description="The file, by its full path.")],
+    to: Annotated[str, Field(
+        description="Its new full path, file name included. Missing folders are made.")],
+) -> str:
+    """Move or rename a photo or video file on this machine's disk.
+
+    Both paths must be in the folders this server is set up with. Refused when something
+    is already at the new path. Immich is not touched. A file in the iCloud Photos folder
+    can be moved out only if immich_upload_file put it there; into it, use that tool.
+
+    Returns:
+        str: JSON {"moved": str, "path": the new path} or an error string.
+    """
+    try:
+        return json.dumps(await asyncio.to_thread(_move_file, path, to),
+                          ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@caller_mcp.tool(
+    name="immich_delete_file",
+    annotations={"title": "Delete a file from this machine", "readOnlyHint": False,
+                 "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+)
+async def immich_delete_file(
+    path: Annotated[str, Field(description="The file, by its full path.")],
+) -> str:
+    """Delete one photo or video file from this machine's disk, for good.
+
+    There is no recycle bin behind this: use it when the person said they no longer need
+    that file. A copy already uploaded to Immich stays there; immich_trash_assets is for
+    that one. In the iCloud Photos folder, only a file immich_upload_file put there.
+
+    Returns:
+        str: JSON {"deleted": str, "note": str for an iCloud file} or an error string.
+    """
+    try:
+        return json.dumps(await asyncio.to_thread(_delete_file, path),
+                          ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+@caller_mcp.tool(
+    name="immich_trash_assets",
+    annotations={"title": "Move photos to the Immich trash", "readOnlyHint": False,
+                 "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+)
+async def immich_trash_assets(
+    asset_ids: Annotated[List[str], Field(description="Asset ids to move to the trash.")],
+) -> str:
+    """Move photographs and videos to Immich's trash, where they are recoverable.
+
+    This is the strongest delete of an asset available here, and it is reversible:
+    Immich keeps trashed items for the retention period set on the server (30 days by
+    default), and they can be restored until then. Permanently erasing them is only
+    possible from Immich's own interface.
+
+    An outside agent's key can trash only what immich_upload_file created in Immich.
+
+    Returns:
+        str: JSON {"trashed": int, "asset_ids": [str], "recoverable": true,
+                   "restore_with": str}
+             or a plain-language error string.
+    """
+    try:
+        if not asset_ids:
+            return "Nothing was trashed: asset_ids is empty."
+        for asset in asset_ids:
+            _check_asset_id(asset)
+        if _for_a_caller.get():
+            others = [a for a in asset_ids if not UPLOAD_LEDGER.ours("immich", a)]
+            if others:
+                return ("Nothing was trashed: these were not created by immich_upload_file, so "
+                        f"they are not an agent's to remove: {', '.join(others)}.")
+        # force is never sent. Immich defaults to the trash; that is the point.
+        await _request("DELETE", "/api/assets", json={"ids": asset_ids})
+        for asset in asset_ids:
+            # If a person restores it, they chose to keep it.
+            UPLOAD_LEDGER.removed("immich", asset)
+        return json.dumps(
+            {"trashed": len(asset_ids), "asset_ids": asset_ids, "recoverable": True,
+             # A caller has no immich_restore_assets.
+             "restore_with": ("the trash page in Immich" if _for_a_caller.get()
+                              else "immich_restore_assets")},
+            ensure_ascii=False, indent=1,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
 if MCP_MODE == "full":
 
-    # The main port has the same five.
+    # The main port has the same nine.
     _notes = {t.name: t.annotations for t in caller_mcp._tool_manager.list_tools()}
     mcp.tool(name="immich_create_album",
              annotations=_notes["immich_create_album"])(immich_create_album)
@@ -3851,6 +4241,14 @@ if MCP_MODE == "full":
              annotations=_notes["immich_picker_page"])(immich_picker_page)
     mcp.tool(name="immich_catalog_pick",
              annotations=_notes["immich_catalog_pick"])(immich_catalog_pick)
+    mcp.tool(name="immich_upload_file",
+             annotations=_notes["immich_upload_file"])(immich_upload_file)
+    mcp.tool(name="immich_move_file",
+             annotations=_notes["immich_move_file"])(immich_move_file)
+    mcp.tool(name="immich_delete_file",
+             annotations=_notes["immich_delete_file"])(immich_delete_file)
+    mcp.tool(name="immich_trash_assets",
+             annotations=_notes["immich_trash_assets"])(immich_trash_assets)
 
     @mcp.tool(
         name="immich_catalog_write",
@@ -4130,37 +4528,6 @@ if MCP_MODE == "full":
             await _request("DELETE", f"/api/albums/{album_id}")
             return json.dumps({"deleted_album_id": album_id, "assets_kept": kept},
                               ensure_ascii=False, indent=1)
-        except Exception as exc:  # noqa: BLE001
-            return _error(exc)
-
-    @mcp.tool(
-        name="immich_trash_assets",
-        annotations={"title": "Move photos to the Immich trash", "readOnlyHint": False,
-                     "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
-    )
-    async def immich_trash_assets(
-        asset_ids: Annotated[List[str], Field(description="Asset ids to move to the trash.")],
-    ) -> str:
-        """Move photographs to Immich's trash, where they are recoverable.
-
-        This is the strongest delete available here, and it is reversible:
-        immich_restore_assets brings them back, and Immich keeps trashed items for
-        the retention period set on the server (30 days by default). Permanently
-        erasing them is only possible from Immich's own interface.
-
-        Returns:
-            str: JSON {"trashed": int, "asset_ids": [str], "recoverable": true,
-                       "restore_with": "immich_restore_assets"}
-                 or a plain-language error string.
-        """
-        try:
-            # force is never sent. Immich defaults to the trash; that is the point.
-            await _request("DELETE", "/api/assets", json={"ids": asset_ids})
-            return json.dumps(
-                {"trashed": len(asset_ids), "asset_ids": asset_ids, "recoverable": True,
-                 "restore_with": "immich_restore_assets"},
-                ensure_ascii=False, indent=1,
-            )
         except Exception as exc:  # noqa: BLE001
             return _error(exc)
 
@@ -4455,22 +4822,24 @@ async def _google_download(client: httpx.AsyncClient, item: Dict[str, Any], path
     return sha.hexdigest(), name, mime
 
 
-async def _immich_upload_file(path: str, name: str, mime: str, item: Dict[str, Any]) -> Dict[str, Any]:
-    when = _google_when(item)
+async def _immich_post_file(path: str, name: str, mime: str, fields: Dict[str, str]) -> Dict[str, Any]:
+    """POST a file from the disk to Immich, streamed: {"id", "status"}."""
     try:
         async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT) as client:
             with open(path, "rb") as fh:
-                resp = await client.post(
-                    f"{IMMICH_URL}/api/assets", headers=_headers(),
-                    files={"assetData": (name, fh, mime)},
-                    data={"deviceId": GOOGLE_DEVICE_ID,
-                          "deviceAssetId": f"gphotos-{item['google_id'][:24]}",
-                          "fileCreatedAt": when, "fileModifiedAt": when},
-                )
+                resp = await client.post(f"{IMMICH_URL}/api/assets", headers=_headers(),
+                                         files={"assetData": (name, fh, mime)}, data=fields)
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         raise ImmichDown(str(exc)) from exc
     resp.raise_for_status()
     return resp.json()
+
+
+async def _upload_google_file(path: str, name: str, mime: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    when = _google_when(item)
+    return await _immich_post_file(path, name, mime, {
+        "deviceId": GOOGLE_DEVICE_ID, "deviceAssetId": f"gphotos-{item['google_id'][:24]}",
+        "fileCreatedAt": when, "fileModifiedAt": when})
 
 
 def _sync_state_load() -> Dict[str, Any]:
@@ -4555,7 +4924,7 @@ async def _sync_google_album(url: str, album_name: Optional[str],
                         known[gid] = verdict["assetId"]
                         already += 1
                         return
-                    created = await _immich_upload_file(path, name, mime, item)
+                    created = await _upload_google_file(path, name, mime, item)
                 known[gid] = created.get("id")
                 if created.get("status") == "duplicate":
                     already += 1
@@ -4769,16 +5138,18 @@ if MCP_MODE == "full":
 OPEN_PATHS = frozenset({"/healthz"})
 
 
-def _is_one_of(given: str, digests: List[str]) -> bool:
-    return any([hmac.compare_digest(_sha256(given), d) for d in digests])
+def _whose(given: str, digests: Dict[str, str]) -> Optional[str]:
+    """The name whose digest is this token's. Every one is compared, whichever fits."""
+    return next(iter([name for name, digest in digests.items()
+                      if hmac.compare_digest(_sha256(given), digest)]), None)
 
 
 class BearerAuth(BaseHTTPMiddleware):
     """The tunnel URL is guessable in principle; this makes knowing it insufficient.
 
-    Each listener takes its own tokens, held as their SHA-256, and no other's."""
+    Each listener takes its own tokens, {name: SHA-256}, and no other's."""
 
-    def __init__(self, app, digests: List[str], allow_query: bool = False):
+    def __init__(self, app, digests: Dict[str, str], allow_query: bool = False):
         super().__init__(app)
         self.digests = digests
         self.allow_query = allow_query
@@ -4794,13 +5165,16 @@ class BearerAuth(BaseHTTPMiddleware):
             return JSONResponse({"error": "not_found"}, status_code=404)
 
         header = request.headers.get("authorization", "")
-        if header.startswith("Bearer ") and _is_one_of(header[7:], self.digests):
-            return await call_next(request)
+        whose = _whose(header[7:], self.digests) if header.startswith("Bearer ") else None
 
         # Fallback for clients that cannot attach a custom header. Off by default:
         # tokens in query strings leak into proxy and server logs, so only enable
         # this if the connector UI leaves no other option.
-        if self.allow_query and _is_one_of(request.query_params.get("token", ""), self.digests):
+        if whose is None and self.allow_query:
+            whose = _whose(request.query_params.get("token", ""), self.digests)
+
+        if whose is not None:
+            _caller_name.set(whose)  # this request's own context
             return await call_next(request)
 
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -4813,13 +5187,13 @@ async def _healthz(_request):
 
 app = mcp.streamable_http_app()
 app.router.routes.append(Route("/healthz", _healthz))
-app.add_middleware(BearerAuth, digests=[_sha256(MCP_BEARER_TOKEN)], allow_query=ALLOW_QUERY_TOKEN)
+app.add_middleware(BearerAuth, digests={MAIN_PORT: _sha256(MCP_BEARER_TOKEN)}, allow_query=ALLOW_QUERY_TOKEN)
 
 # The private listener: /mcp and nothing else, a token in the header and never in the URL.
 private_app = None
 if CALLER_TOKENS:
     private_app = caller_mcp.streamable_http_app()
-    private_app.add_middleware(BearerAuth, digests=[_digest(t) for t in CALLER_TOKENS.values()])
+    private_app.add_middleware(BearerAuth, digests={name: _digest(t) for name, t in CALLER_TOKENS.items()})
 
 
 class RedactToken(logging.Filter):
