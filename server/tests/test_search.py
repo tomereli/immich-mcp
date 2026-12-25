@@ -232,6 +232,88 @@ def test_an_unknown_country_lists_the_known_ones(immich, search):
     assert "Czechia, Guatemala, Israel" in said["note"]
 
 
+def test_favourites_state_and_several_people_combine(immich, search):
+    immich.gets["/api/search/person"] = lambda q: [
+        {"id": MASHA, "name": "Masha"}] if q["name"] == "Masha" else [
+        {"id": MASHA_K, "name": "Dana"}]
+    immich.posts["/api/search/metadata"] = lambda body: _page(
+        [{**_asset(1, video=True), "isFavorite": True}])
+
+    said = search(favorite=True, state="Bavaria", person="Masha",
+                  people=["Dana", MASHA, " "], type=search.module.AssetKind.VIDEO)
+
+    body = _only_post(immich)[1]
+    assert body["isFavorite"] is True and body["state"] == "Bavaria"
+    assert body["personIds"] == [MASHA, MASHA_K] and body["type"] == "VIDEO"
+    assert said["assets"][0]["is_favorite"] is True
+
+
+def test_favorite_false_is_asked_for_and_unset_is_not(immich, search):
+    immich.posts["/api/search/smart"] = lambda body: _page([_asset(1)])
+
+    assert search(query="beach", favorite=False)["assets"][0]["is_favorite"] is False
+    search(query="beach")
+
+    assert immich.posted[0][1]["isFavorite"] is False
+    assert "isFavorite" not in immich.posted[1][1]
+
+
+def test_an_unknown_city_lists_the_ones_in_that_country(immich, search):
+    immich.posts["/api/search/metadata"] = lambda body: _page([])
+    known = {"country": ["Germany", "Israel"], "city": ["Köln", "Münster"]}
+    asked = []
+    immich.gets["/api/search/suggestions"] = lambda q: asked.append(q) or known[q["type"]]
+
+    said = search(country="Germany", city="Koln")
+
+    assert "no city called 'Koln' in Germany" in said["note"]
+    assert "Köln, Münster" in said["note"]
+    assert asked[-1]["country"] == "Germany"
+
+
+def test_a_long_list_of_cities_is_cut_to_the_closest(immich, search):
+    immich.posts["/api/search/metadata"] = lambda body: _page([])
+    immich.gets["/api/search/suggestions"] = lambda q: (
+        ["Town %d" % n for n in range(200)] + ["Köln"])
+
+    note = search(city="Koln")["note"]
+
+    assert "It knows 201 cities" in note and "Köln" in note and "Town 7" not in note
+
+
+def test_a_known_place_with_nothing_in_it_has_no_note(immich, search):
+    immich.posts["/api/search/metadata"] = lambda body: _page([])
+    immich.gets["/api/search/suggestions"] = lambda q: ["Bavaria"]
+
+    assert "note" not in search(state="Bavaria", favorite=True)
+
+
+def test_people_are_listed_by_name_across_pages(immich, search):
+    pages = {"1": {"people": [{"id": MASHA_K, "name": "dana", "isHidden": True},
+                              {"id": "p-3", "name": ""}], "hasNextPage": True},
+             "2": {"people": [{"id": MASHA, "name": "Beni", "isHidden": False}],
+                   "hasNextPage": False}}
+    immich.gets["/api/people"] = lambda q: pages[q["page"]]
+
+    said = json.loads(asyncio.run(search.module.immich_list_people()))
+
+    assert said == {"count": 2, "unnamed": 1, "people": [
+        {"person_id": MASHA, "name": "Beni", "is_hidden": False},
+        {"person_id": MASHA_K, "name": "dana", "is_hidden": True}]}
+
+
+def test_metadata_says_favourite_and_who_is_in_it(immich, search):
+    immich.assets[ALBUM] = {**_asset(1), "id": ALBUM, "isFavorite": True,
+                            "people": [{"id": MASHA, "name": "Masha"}, {"id": "p-2", "name": ""}]}
+    immich.gets["/api/albums"] = lambda q: []
+
+    said = json.loads(asyncio.run(search.module.immich_get_asset_metadata(ALBUM)))
+
+    assert said["is_favorite"] is True
+    assert said["people"] == [{"person_id": MASHA, "name": "Masha"},
+                              {"person_id": "p-2", "name": None}]
+
+
 def test_limit_is_bounded_like_the_other_list_tools(search):
     tool = asyncio.run(search.module.mcp.list_tools())
     schema = next(t for t in tool if t.name == "immich_search").inputSchema["properties"]

@@ -19,8 +19,9 @@ you: "has the hoya put out new growth since June?"
 | `immich_list_albums` | album id, name, asset count, most recent asset + `days_ago` | read |
 | `immich_list_assets` | assets in an album, `newest`/`oldest`, paginated, each with `days_ago` | read |
 | `immich_get_image` | one photo as an MCP **image content block**, resized, JPEG | read |
-| `immich_get_asset_metadata` | date, dimensions, size, camera, album membership — plus duration/fps/rotation for video | read |
-| `immich_search` | the whole library by what is in the picture (CLIP), country, city, person, date range, album and type, combined, leaving out the albums it is told to exclude; each entry with its place | read |
+| `immich_get_asset_metadata` | date, dimensions, size, camera, favourite, people, album membership — plus duration/fps/rotation for video | read |
+| `immich_search` | the whole library by what is in the picture (CLIP), country, state, city, person or several people together, favourite, date range, album and type, combined, leaving out the albums it is told to exclude; each entry with its place | read |
+| `immich_list_people` | the people named in Immich, for `immich_search`, and how many face groups have no name yet | read |
 | `immich_whats_new` | what was uploaded to Immich since a moment (default 7 days): a summary per album (count, capture-date range, 3 sample ids), or one album's new assets paged with `album_id` (`none` for those in no album) | read |
 | `immich_list_unfiled_assets` | photos in no album yet — the inbox a phone's auto-backup fills | read |
 | `immich_get_video_frames` | still frames from a video at chosen timestamps, as images | read |
