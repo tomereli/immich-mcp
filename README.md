@@ -50,6 +50,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_upload_file` | upload photos and videos that are on this machine's disk into an Immich album **by name**, into iCloud Photos, or both: one path, several, or a folder and a glob; returns a link to each | full |
 | `immich_move_file` | move or rename a media file on this machine's disk, never onto an existing one | full |
 | `immich_delete_file` | delete a media file from this machine's disk, for good | full |
+| `cleanup_media` | list a project's old drafts, and remove them once a person said yes to that list | full |
 | `immich_trash_assets` | move photos to Immich's trash — recoverable | full |
 | `immich_restore_assets` | bring them back out of the trash | full |
 
@@ -112,6 +113,7 @@ immich_upload_file(destination="both", album_name="Trip", path="...", project="t
 - **Twice.** A file whose checksum Immich holds is not sent again: it comes back as `duplicate` with the existing id, and is put in the album. `in_trash` says that Immich has it in its trash.
 - **iCloud.** `destination="icloud"` copies the file into `ICLOUD_DIR`, the folder iCloud for Windows sends to iCloud Photos (`Pictures\iCloud Photos\Photos`), written the same way as `FILE_ROOTS`. Never over another file. There is no album there, and the answer confirms the copy, not that the phone has it. `ICLOUD_DIR` may not overlap `FILE_ROOTS`.
 - **The ledger.** Every upload is a row in `UPLOAD_LEDGER` (default `/models/uploads.sqlite`): destination, asset id or path, file name, project, draft or final, whose key, and when. It is also what may be taken back. In the iCloud folder, only a file an upload created, with the bytes it had, can be moved or deleted. An outside agent can trash only assets an upload created. An upload that found the file already there gives no such right.
+- **Old drafts.** `cleanup_media("trip")` lists a project's drafts that a newer upload of the same name replaced in the same place (`Trailer v46.mp4` and `Trailer v47.mp4` are one name) and those older than 14 days, and changes nothing. With `dry_run=false` and the list's `confirm` it removes exactly that list: to Immich's trash, and out of the iCloud folder. A list that has changed since is refused. A final, a favourite in Immich, and anything not in the ledger are never on it.
 - **The link** starts with `IMMICH_WEB_URL`, else the external domain set in Immich, else `https://my.immich.app`, Immich's own redirect to a person's server.
 
 ---
@@ -268,7 +270,7 @@ MCP_PRIVATE_PORT=3001
 - `agent=sha256:<64 hex digits>` holds the SHA-256 of a token instead of the token. The caller makes a long random token, keeps it, and sends only the hash, so the token never travels. The hash itself opens nothing.
 - With `MCP_CALLER_TOKENS` empty there is no second listener. A malformed entry, a repeated name or token, a missing `MCP_PRIVATE_PORT`, or one equal to `PORT` stops the server at start; the message never quotes a token.
 
-Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page`, `immich_catalog_pick`, `immich_upload_file`, `immich_move_file`, `immich_delete_file` and `immich_trash_assets`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
+Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page`, `immich_catalog_pick`, `immich_upload_file`, `immich_move_file`, `immich_delete_file`, `immich_trash_assets` and `cleanup_media`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
 
 Publish the private port on loopback or a private network, not through the Funnel.
 
