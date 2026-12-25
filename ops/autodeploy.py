@@ -21,7 +21,10 @@ service runs, and the service is recreated with `up -d --no-deps --no-build
 else in a project. Nothing is ever taken `down`. Every `up` adds an override,
 ops/compose-limits.yml, that holds the service to LIMITS (4 cores, 4 GB, no
 swap) and gives it two folders of this machine to read and write (MOUNTS): Videos
-and iCloud Photos, whatever the compose file it came from says.
+and iCloud Photos, whatever the compose file it came from says. It also gives it
+the addresses Tailscale leads to its two listeners (UPLOAD_ROUTES), for files sent
+from other machines. An address is a secret: it is in that override and in no
+output, record or log.
 
 **The suite ran on GitHub's hosted runner** (this repository is public, so
 nobody's pull request runs on the PC). This reads the `suite` check on the
@@ -61,6 +64,7 @@ import sys
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
@@ -87,6 +91,8 @@ MOUNTS = {
     "ICLOUD_DIR": (os.environ.get("IMMICH_MCP_ICLOUD", "").strip()
                    or "C:/Users/Tomer/Pictures/iCloud Photos/Photos", "/icloud"),
 }
+# Where the server reads the address of each listener, and which svc key has its port.
+UPLOAD_ROUTES = {"UPLOAD_URL": "url", "UPLOAD_PRIVATE_URL": "private"}
 LIMITS_FILE = REPO_ROOT / "ops" / "compose-limits.yml"
 
 BUILD_TIMEOUT = 1800.0
@@ -162,29 +168,88 @@ def service_of(container: str = CONTAINER) -> dict:
         raise NoContainer("%s does not publish its main port, so nothing can ask it what it runs" % container)
     return {"container": container, "project": project, "service": service, "files": files,
             "workdir": workdir, "image": image.rsplit(":", 1)[0] if ":" in image.split("/")[-1] else image,
-            "image_id": info.get("Image") or "", "url": "http://127.0.0.1:%s" % port}
+            "image_id": info.get("Image") or "", "url": "http://127.0.0.1:%s" % port,
+            "private": container_info.private_address(info)}
+
+
+def _tailscale(what: str) -> dict:
+    for exe in ("tailscale", r"C:\Program Files\Tailscale\tailscale.exe"):
+        out = _run([exe, what, "status", "--json"], timeout=30)
+        if out.returncode == 0:
+            try:
+                said = json.loads(out.stdout or "{}")
+            except ValueError:
+                return {}
+            return said if isinstance(said, dict) else {}
+    return {}
+
+
+def _port_of(address: str) -> int | None:
+    try:
+        return urllib.parse.urlsplit(address if "//" in address else "//" + address).port
+    except ValueError:
+        return None
+
+
+def _routes(status: dict):
+    """(address, public, what it leads to) of every https mount Tailscale serves."""
+    for config in [status, *(status.get("Foreground") or {}).values()]:
+        for host, web in (config.get("Web") or {}).items():
+            name, _, port = host.rpartition(":")
+            if not ((config.get("TCP") or {}).get(port) or {}).get("HTTPS"):
+                continue
+            public = bool((config.get("AllowFunnel") or {}).get(host))
+            for mount, handler in (web.get("Handlers") or {}).items():
+                yield ("https://%s%s%s" % (name, "" if port == "443" else ":" + port,
+                                           mount.rstrip("/")), public, handler.get("Proxy") or "")
+
+
+def upload_urls(svc: dict) -> dict:
+    """{setting: address}: the mount that leads to each listener, with /upload after it.
+
+    The private listener is never given a public route: that would be a mistake to
+    fix, not an address to hand out. Of two routes to the main one, the public wins."""
+    routes = [r for what in ("serve", "funnel") for r in _routes(_tailscale(what))]
+    found = {}
+    for setting, key in UPLOAD_ROUTES.items():
+        port = _port_of(svc.get(key) or "")
+        fits = []
+        for address, public, proxy in routes:
+            leads = urllib.parse.urlsplit(proxy)
+            if (port and leads.hostname in ("127.0.0.1", "localhost") and _port_of(proxy) == port
+                    and leads.path.rstrip("/") in ("", "/mcp")):
+                fits.append((public, address + "/upload"))
+        if key == "private" and any(public for public, _ in fits):
+            continue
+        if fits:
+            found[setting] = max(fits, key=lambda f: f[0])[1]
+    return found
 
 
 def mounts_here() -> dict:
     return {k: v for k, v in MOUNTS.items() if Path(v[0]).is_dir()}
 
 
-def write_limits(service: str, path: Path | None = None, mounts: bool = True) -> Path:
+def write_limits(service: str, path: Path | None = None, mounts: bool = True,
+                 urls: dict | None = None) -> Path:
     """The compose override that boxes the service in: LIMITS, under its name,
-    and the folders of this machine it may change files in."""
+    the folders of this machine it may change files in, and its upload addresses."""
     path = path or LIMITS_FILE
     lines = ["# Written by ops/autodeploy.py on every deploy; edit LIMITS there.",
              "services:", "  %s:" % json.dumps(service)]
     lines += ["    %s: %s" % (k, json.dumps(v)) for k, v in LIMITS.items()]
+    def literal(value: str) -> str:
+        return json.dumps(value.replace("$", "$$"))  # compose fills in a bare $
+
     here = mounts_here() if mounts else {}
-    if here:
-        # compose fills in a bare $
-        here = {k: (source.replace("$", "$$"), inside) for k, (source, inside) in here.items()}
+    settings = {**{k: "%s=%s" % v for k, v in here.items()}, **(urls or {})}
+    if settings:
         lines += ["    environment:"]
-        lines += ["      %s: %s" % (k, json.dumps("%s=%s" % v)) for k, v in here.items()]
+        lines += ["      %s: %s" % (k, literal(v)) for k, v in settings.items()]
+    if here:
         lines += ["    volumes:"]
         for source, inside in here.values():
-            lines += ["      - type: bind", "        source: %s" % json.dumps(source),
+            lines += ["      - type: bind", "        source: %s" % literal(source),
                       "        target: %s" % json.dumps(inside)]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -197,7 +262,8 @@ def compose_up(svc: dict, mounts: bool = True) -> subprocess.CompletedProcess:
     args = ["docker", "compose", "-p", svc["project"], "--project-directory", svc["workdir"]]
     # Windows paths in the labels, whatever this runs on: split on \ and / both
     files = [f for f in svc["files"] if PureWindowsPath(f).name != LIMITS_FILE.name]
-    files.append(str(write_limits(svc["service"], mounts=mounts)))
+    files.append(str(write_limits(svc["service"], mounts=mounts,
+                                  urls=svc["upload"] if "upload" in svc else upload_urls(svc))))
     for f in files:
         args += ["-f", f]
     args += ["up", "-d", "--no-deps", "--no-build", "--force-recreate", svc["service"]]
@@ -438,6 +504,12 @@ def _with_the_build(repo: Path, svc: dict, sha: str, before: dict, out: dict,
     out["folders"] = {source: "mounted" if k in here else "not a folder here, so not mounted"
                       for k, (source, _) in MOUNTS.items()}
     log("folders: %s" % json.dumps(out["folders"], ensure_ascii=False))
+    svc = dict(svc, upload=upload_urls(svc))
+    # Never the address itself: the main one's path is a secret.
+    out["upload"] = {setting: "found" if setting in svc["upload"]
+                     else "no Tailscale route to this listener, so it takes no upload from outside"
+                     for setting in UPLOAD_ROUTES}
+    log("upload addresses: %s" % json.dumps(out["upload"]))
     up = compose_up(svc)
     if up.returncode != 0 or not wait_for(svc, sha):
         out["summary"] = ("the new container did not start" if up.returncode

@@ -79,6 +79,8 @@ class Machine:
             self.running = self.images[IMAGE + ":latest"] if self.up_answers or \
                 self.images[IMAGE + ":latest"] == OLD else "never"
             return self.done(args)
+        if "tailscale" in args[0]:
+            return self.done(args, code=127, err="not found")
         if args[1].endswith("verify.py"):
             code = self.verify_codes.pop(0) if self.verify_codes else 0
             out = {0: "ok   healthz\nok   build\n", 1: "ok   healthz\nFAIL build: running x\n",
@@ -258,7 +260,7 @@ def test_the_service_is_read_off_the_container(machine):
     assert svc == {"container": "immich_mcp_live", "project": "immich-mcp-live",
                    "service": "immich-mcp-live", "files": [r"C:\live\docker-compose.yml"],
                    "workdir": r"C:\live", "image": IMAGE, "image_id": "sha256:running",
-                   "url": "http://127.0.0.1:3002"}
+                   "url": "http://127.0.0.1:3002", "private": ""}
 
 
 def _compose_files(call: list[str]) -> list[str]:
@@ -378,3 +380,76 @@ def test_a_mount_docker_refuses_does_not_stop_the_way_back(machine, tmp_path, mo
     code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
     assert code == 1 and "did not start" in out["summary"]
     assert machine.running == OLD and out["live"] == OLD
+
+
+# ------------------------------------------------------------ the upload addresses
+
+def _served(*mounts):
+    """`tailscale serve status --json` with (host:port, mount, proxy, funnel)."""
+    said = {"TCP": {}, "Web": {}, "AllowFunnel": {}}
+    for host, mount, proxy, funnel in mounts:
+        said["TCP"][host.rpartition(":")[2]] = {"HTTPS": True}
+        said["Web"].setdefault(host, {"Handlers": {}})["Handlers"][mount] = {"Proxy": proxy}
+        if funnel:
+            said["AllowFunnel"][host] = True
+    return said
+
+
+MAIN_MOUNT = ("pc.ts.net:443", "/secret-path", "http://127.0.0.1:3002", True)
+PRIVATE_MOUNT = ("pc.ts.net:8453", "/immich/mcp", "http://127.0.0.1:3103/mcp", False)
+SVC = {"url": "http://127.0.0.1:3002", "private": "127.0.0.1:3103"}
+
+
+def _with_tailscale(machine, monkeypatch, status):
+    run = machine.run
+
+    def answer(args, **kw):
+        if str(args[0]).endswith(("tailscale", "tailscale.exe")):
+            machine.calls.append([str(a) for a in args])
+            if status is None:
+                return machine.done(args, code=127, err="not found")
+            return machine.done(args, out=json.dumps(status))
+        return run(args, **kw)
+
+    monkeypatch.setattr(autodeploy, "_run", answer)
+
+
+@pytest.mark.parametrize("mounts, want", [
+    ([MAIN_MOUNT, PRIVATE_MOUNT], {"UPLOAD_URL": "https://pc.ts.net/secret-path/upload",
+                                   "UPLOAD_PRIVATE_URL": "https://pc.ts.net:8453/immich/mcp/upload"}),
+    ([("pc.ts.net:443", "/", "http://localhost:3002/mcp", True)],
+     {"UPLOAD_URL": "https://pc.ts.net/upload"}),
+    # the public route wins, whichever comes first
+    ([("pc.ts.net:8443", "/tailnet", "http://127.0.0.1:3002", False), MAIN_MOUNT],
+     {"UPLOAD_URL": "https://pc.ts.net/secret-path/upload"}),
+    # the private listener on a public route is not handed out
+    ([PRIVATE_MOUNT[:3] + (True,)], {}),
+    ([("pc.ts.net:443", "/other", "http://127.0.0.1:9999", True),
+      ("pc.ts.net:443", "/deep", "http://127.0.0.1:3002/healthz", True)], {}),
+    ([], {}),
+])
+def test_the_addresses_are_read_off_tailscale(machine, monkeypatch, mounts, want):
+    _with_tailscale(machine, monkeypatch, _served(*mounts))
+    assert autodeploy.upload_urls(SVC) == want
+
+
+def test_a_foreground_funnel_counts_and_no_tailscale_is_no_address(machine, monkeypatch):
+    _with_tailscale(machine, monkeypatch, {"Foreground": {"1": _served(MAIN_MOUNT)}})
+    assert autodeploy.upload_urls(SVC) == {"UPLOAD_URL": "https://pc.ts.net/secret-path/upload"}
+    _with_tailscale(machine, monkeypatch, None)
+    assert autodeploy.upload_urls(SVC) == {}
+    assert autodeploy.upload_urls({"url": "", "private": ""}) == {}
+
+
+def test_the_deploy_sets_the_address_and_never_says_it(machine, tmp_path, monkeypatch):
+    _with_tailscale(machine, monkeypatch, _served(MAIN_MOUNT))
+    logged = []
+    code, out = autodeploy.deploy(tmp_path, "test", log=logged.append)
+    assert code == 0, out
+    assert ('UPLOAD_URL: "https://pc.ts.net/secret-path/upload"'
+            in autodeploy.LIMITS_FILE.read_text(encoding="utf-8"))
+    assert out["upload"]["UPLOAD_URL"] == "found"
+    assert "no Tailscale route" in out["upload"]["UPLOAD_PRIVATE_URL"]
+    assert "secret-path" not in json.dumps(out) + "".join(logged)
+    record = tmp_path / "ops" / "deployed.json"
+    assert not record.exists() or "secret-path" not in record.read_text(encoding="utf-8")

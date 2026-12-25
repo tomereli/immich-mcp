@@ -37,6 +37,10 @@
       # ICLOUD_DIR: C:/Users/me/Pictures/iCloud Photos/Photos=/icloud
       # What was uploaded, by whom, on the /models volume.
       # UPLOAD_LEDGER: /models/uploads.sqlite
+      # The address that leads from outside to this server's /upload, per listener, for
+      # files sent from other machines (immich_upload_ticket).
+      # UPLOAD_URL: https://my-machine.my-tailnet.ts.net/immichmcp/upload
+      # UPLOAD_PRIVATE_URL:
       IMMICH_WEB_URL: ${IMMICH_WEB_URL:-}
       # immich_sync_google_album remembers the albums it synced here, on the
       # /models volume, so a call without a url can re-sync them all.

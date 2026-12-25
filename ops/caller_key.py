@@ -159,7 +159,8 @@ def _apply(repo: Path, svc: dict, env_file: Path, old: bytes, callers: dict[str,
 
     if callers:
         _write(compose, override(svc["service"]).encode("utf-8"))
-    wanted = dict(svc, files=others + ([str(compose)] if callers else []))
+    wanted = dict(svc, files=others + ([str(compose)] if callers else []),
+                  private="127.0.0.1:%d" % PRIVATE_PORT if callers else "")
     try:
         _write(env_file, new)
         why = _recreate(wanted, sha)

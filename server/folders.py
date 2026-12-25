@@ -79,6 +79,9 @@ def sha1_of(path: str) -> str:
 
 def beside(root: Root, name: str) -> str:
     """The path of `name` directly in a root, as the host spells it."""
+    if root.windows and _NOT_IN_A_WINDOWS_NAME.search(name):
+        # Before the join: ntpath reads "a:b.mp4" as another drive and drops the root.
+        raise Refused(f"{name!r} was refused: Windows does not allow such a name.")
     return (ntpath if root.windows else posixpath).join(root.host, name)
 
 
@@ -107,6 +110,21 @@ def _onto(source: str, target: Found) -> None:
         if os.path.exists(source):
             os.remove(target.real)
         raise
+
+
+def keep(part: str, target: Found) -> Found:
+    """Give a whole file its name: `target`, or "name (2).mp4" when another file has it."""
+    stem, end = os.path.splitext(target.real)
+    shown, shown_end = os.path.splitext(target.shown)
+    for n in range(1, 1000):
+        more = "" if n == 1 else f" ({n})"
+        named = target._replace(real=stem + more + end, shown=shown + more + shown_end)
+        try:
+            _onto(part, named)
+            return named
+        except Refused:
+            continue
+    raise Refused(f"{target.shown} and a thousand names like it are taken.")
 
 
 def copy(source: str, target: Found) -> None:

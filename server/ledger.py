@@ -11,8 +11,11 @@ One SQLite file. Stdlib only.
 from __future__ import annotations
 
 import hashlib
+import hmac
+import json
 import os
 import re
+import secrets
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -30,6 +33,15 @@ CREATE TABLE IF NOT EXISTS uploads (
   removed_at TEXT              -- taken back; what is there after that is not ours
 );
 CREATE INDEX IF NOT EXISTS uploads_item ON uploads(item);
+CREATE TABLE IF NOT EXISTS tickets (
+  id INTEGER PRIMARY KEY,
+  hash TEXT NOT NULL,          -- SHA-256 of the ticket; the ticket itself is not kept
+  filename TEXT NOT NULL, size INTEGER NOT NULL,
+  private INTEGER NOT NULL,    -- which listener gave it, and takes it
+  wants TEXT NOT NULL,         -- JSON: where the file goes once it is here
+  caller TEXT NOT NULL,
+  at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT
+);
 """
 
 
@@ -79,6 +91,33 @@ class Ledger:
             db.execute("INSERT INTO uploads (destination, item, filename, sha1, status, project,"
                        " kind, caller, at) VALUES (?,?,?,?,?,?,?,?,?)",
                        (destination, item, filename, sha1, status, project, kind, caller, _now()))
+
+    def issue(self, filename: str, size: int, private: bool, wants: Dict[str, Any], caller: str,
+              seconds: int) -> tuple:
+        """(ticket, when it expires): good for one upload of this file."""
+        ticket = secrets.token_urlsafe(32)
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+        with self.open() as db, db:
+            db.execute("INSERT INTO tickets (hash, filename, size, private, wants, caller, at,"
+                       " expires_at) VALUES (?,?,?,?,?,?,?,?)",
+                       (hashlib.sha256(ticket.encode()).hexdigest(), filename, size, int(private),
+                        json.dumps(wants), caller, _now(), expires))
+        return ticket, expires
+
+    def take(self, ticket: str, private: bool) -> Optional[Dict[str, Any]]:
+        """What a ticket is for, and from now on it is used. None when it is no good."""
+        given, now = hashlib.sha256(ticket.encode()).hexdigest(), datetime.now(timezone.utc)
+        with self.open() as db, db:
+            fits = [dict(r) for r in db.execute("SELECT * FROM tickets WHERE used_at IS NULL")
+                    if hmac.compare_digest(r["hash"], given)]
+            for t in fits:
+                if bool(t["private"]) != private or datetime.fromisoformat(t["expires_at"]) <= now:
+                    return None
+                # Of two uploads at once, one changes the row.
+                if db.execute("UPDATE tickets SET used_at = ? WHERE id = ? AND used_at IS NULL",
+                              (_now(), t["id"])).rowcount == 1:
+                    return {**t, "wants": json.loads(t["wants"])}
+        return None
 
     def ours(self, destination: str, item: str, sha1: Optional[str] = None) -> bool:
         """Whether an upload put this there and nothing took it back. With `sha1`, also
