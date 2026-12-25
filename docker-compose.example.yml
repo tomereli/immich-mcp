@@ -33,6 +33,10 @@
       # The folders immich_upload_file, immich_move_file and immich_delete_file work
       # in: HOST=/container, with ; between two. Mount each below. Empty: none.
       # FILE_ROOTS: C:/Users/me/Videos=/videos
+      # The folder iCloud for Windows sends to iCloud Photos, for destination=icloud.
+      # ICLOUD_DIR: C:/Users/me/Pictures/iCloud Photos/Photos=/icloud
+      # What was uploaded, by whom, on the /models volume.
+      # UPLOAD_LEDGER: /models/uploads.sqlite
       IMMICH_WEB_URL: ${IMMICH_WEB_URL:-}
       # immich_sync_google_album remembers the albums it synced here, on the
       # /models volume, so a call without a url can re-sync them all.
@@ -43,6 +47,7 @@
       - ./immich-mcp-models:/models
       - ${MUSIC_FOLDER:-./music}:/music:ro
       # - C:/Users/me/Videos:/videos   # read and write, for FILE_ROOTS
+      # - C:/Users/me/Pictures/iCloud Photos/Photos:/icloud
     ports:
       - '3000:3000'
       # The private listener, on loopback only. Never put it behind a public tunnel.

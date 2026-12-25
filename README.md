@@ -47,7 +47,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_update_album` | rename an album or change its description | full |
 | `immich_remove_from_album` | take assets out of an album; they stay in the library | full |
 | `immich_delete_album` | delete an album; its photographs stay in the library | full |
-| `immich_upload_file` | upload photos and videos that are on this machine's disk into an album **by name**: one path, several, or a folder and a glob; returns a link to each | full |
+| `immich_upload_file` | upload photos and videos that are on this machine's disk into an Immich album **by name**, into iCloud Photos, or both: one path, several, or a folder and a glob; returns a link to each | full |
 | `immich_move_file` | move or rename a media file on this machine's disk, never onto an existing one | full |
 | `immich_delete_file` | delete a media file from this machine's disk, for good | full |
 | `immich_trash_assets` | move photos to Immich's trash — recoverable | full |
@@ -63,7 +63,7 @@ Deleting an album deletes the label, not the contents; Immich albums are tags ra
 
 The reasoning: an agent can be talked into things, and "clean that up" is genuinely ambiguous. Making the worst case cost a click to undo is cheaper than making the tool descriptions eloquent.
 
-The exception is outside Immich: `immich_delete_file` deletes a media file from the disk for good, only in the folders `FILE_ROOTS` names. With `FILE_ROOTS` empty there are none.
+The exception is outside Immich: `immich_delete_file` deletes a media file from the disk for good, only in the folders `FILE_ROOTS` names, or in `ICLOUD_DIR` a file an upload put there. With both empty there are none.
 
 Every entry carries `days_ago` alongside the timestamp, so a model comparing dates never has to do arithmetic it might get wrong.
 
@@ -104,11 +104,14 @@ A finished video is often on the disk of the machine that runs Immich. `immich_u
 immich_upload_file(album_name="Trip", path="C:\\Users\\me\\Videos\\Trip\\Trailer.mp4")
 immich_upload_file(album_name="Trip", folder="C:\\Users\\me\\Videos\\Trip", glob="*Story*.mp4")
   -> {"album_id", "album_name", "files": [{"path", "asset_id", "status": "created"|"duplicate", "link"}]}
+immich_upload_file(destination="both", album_name="Trip", path="...", project="trip", kind="draft")
 ```
 
-- **Where.** `FILE_ROOTS` is `HOST=/container`, with `;` between two: the folder as the host spells it, and where it is mounted in the container, read and write. A caller cannot change it. Every path is resolved first, `..` and links included, and refused outside those folders. Empty: these tools refuse everything. `ops/autodeploy.py` mounts the Videos folder of the machine it deploys on (`IMMICH_MCP_VIDEOS`) at `/videos` and sets `FILE_ROOTS` to match.
+- **Where.** `FILE_ROOTS` is `HOST=/container`, with `;` between two: the folder as the host spells it, and where it is mounted in the container, read and write. A caller cannot change it. Every path is resolved first, `..` and links included, and refused outside those folders. Empty: these tools refuse everything. `ops/autodeploy.py` mounts the Videos and iCloud Photos folders of the machine it deploys on (`IMMICH_MCP_VIDEOS`, `IMMICH_MCP_ICLOUD`) and sets `FILE_ROOTS` and `ICLOUD_DIR` to match.
 - **What.** mp4, mov, m4v, jpg, jpeg, png and heic; nothing else is uploaded, moved or deleted, and a file cannot be moved to another ending.
 - **Twice.** A file whose checksum Immich holds is not sent again: it comes back as `duplicate` with the existing id, and is put in the album. `in_trash` says that Immich has it in its trash.
+- **iCloud.** `destination="icloud"` copies the file into `ICLOUD_DIR`, the folder iCloud for Windows sends to iCloud Photos (`Pictures\iCloud Photos\Photos`), written the same way as `FILE_ROOTS`. Never over another file. There is no album there, and the answer confirms the copy, not that the phone has it. `ICLOUD_DIR` may not overlap `FILE_ROOTS`.
+- **The ledger.** Every upload is a row in `UPLOAD_LEDGER` (default `/models/uploads.sqlite`): destination, asset id or path, file name, project, draft or final, whose key, and when. It is also what may be taken back. In the iCloud folder, only a file an upload created, with the bytes it had, can be moved or deleted. An outside agent can trash only assets an upload created. An upload that found the file already there gives no such right.
 - **The link** starts with `IMMICH_WEB_URL`, else the external domain set in Immich, else `https://my.immich.app`, Immich's own redirect to a person's server.
 
 ---

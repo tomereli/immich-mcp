@@ -17,6 +17,7 @@ from test_clip import ASSET, _call
 
 ALBUM = "44444444-2222-4333-8444-555555555555"
 HOST = r"C:\Users\Me\Videos"
+CLOUD = r"C:\Users\Me\Pictures\iCloud Photos\Photos"
 ALBUM_ASSETS = "/api/albums/%s/assets" % ALBUM
 CHECK = "/api/assets/bulk-upload-check"
 
@@ -66,9 +67,17 @@ def library(immich):
 
 
 @pytest.fixture
-def server(load_server, library, videos):
+def icloud(tmp_path):
+    folder = tmp_path / "icloud"
+    folder.mkdir()
+    (folder / "IMG_1.mp4").write_bytes(b"he shot this")
+    return folder
+
+
+@pytest.fixture
+def server(load_server, library, videos, icloud):
     return load_server("full", immich_url=library.url, callers=CALLERS,
-                       file_roots="%s=%s" % (HOST, videos))
+                       file_roots="%s=%s" % (HOST, videos), icloud="%s=%s" % (CLOUD, icloud))
 
 
 def _upload(module, **args):
@@ -177,6 +186,7 @@ def test_files_the_call_has_no_time_for_are_named(server, library, videos, monke
     ({"path": HOST + r"\a.mp4", "filename": "c.exe"}, "only mp4"),
     ({"path": HOST + r"\a.mp4", "taken_at": "yesterday"}, "ISO 8601"),
     ({"path": HOST + r"\a.mp4", "album_name": " "}, "album_name"),
+    ({"path": HOST + r"\a.mp4", "destination": "icloud"}, "only possible in Immich"),
 ])
 def test_a_call_that_cannot_work_asks_immich_nothing(server, library, args, why):
     assert why in _upload(server, **args)
@@ -217,7 +227,7 @@ def _outside(videos):
 
 
 def test_nothing_outside_the_roots_is_uploaded_moved_or_deleted(server, library, videos):
-    before = sorted(str(p) for p in videos.parent.rglob("*") if p.name != "catalog.sqlite")
+    before = sorted(str(p) for p in videos.parent.rglob("*") if p.suffix != ".sqlite")
     ways = _outside(videos)
     inside = HOST + r"\Trip\Trailer one.mp4"
     for way in ways:
@@ -303,13 +313,17 @@ def test_a_move_between_two_roots_copies_and_loses_nothing(tmp_path, monkeypatch
     (tmp_path / "one" / "a.mp4").write_bytes(b"film")
     both = folders.Folders(folders.parse(
         "/host/one=%s; /host/two=%s" % (tmp_path / "one", tmp_path / "two")))
+    source, target = both.own_file("/host/one/a.mp4"), both.target("/host/two/b.mp4")
+    rename = os.rename
 
-    def another_device(*_):
-        raise OSError(errno.EXDEV, "cross-device")
+    def another_device(a, b):
+        if os.path.dirname(a) != os.path.dirname(b):
+            raise OSError(errno.EXDEV, "cross-device")
+        rename(a, b)
 
     monkeypatch.setattr(folders.os, "rename", another_device)
     if copy_works:
-        assert both.move("/host/one/a.mp4", "/host/two/b.mp4") == ("/host/one/a.mp4", "/host/two/b.mp4")
+        folders.move(source, target)
         assert (tmp_path / "two" / "b.mp4").read_bytes() == b"film"
         assert not (tmp_path / "one" / "a.mp4").exists()
     else:
@@ -318,9 +332,9 @@ def test_a_move_between_two_roots_copies_and_loses_nothing(tmp_path, monkeypatch
 
         monkeypatch.setattr(folders.shutil, "copyfile", full)
         with pytest.raises(OSError):
-            both.move("/host/one/a.mp4", "/host/two/b.mp4")
+            folders.move(source, target)
         assert (tmp_path / "one" / "a.mp4").read_bytes() == b"film"
-        assert not (tmp_path / "two" / "b.mp4").exists()
+        assert list((tmp_path / "two").iterdir()) == []
 
 
 def test_a_file_is_deleted_and_the_answer_says_so(server, library, videos):
@@ -345,6 +359,7 @@ def test_an_asset_goes_to_the_trash_and_the_trash_is_never_emptied(server, libra
     library.deletes["/api/assets"] = lambda body: {}
     said = json.loads(_call(server, "immich_trash_assets", {"asset_ids": [ASSET]})[0].text)
     assert said["trashed"] == 1 and said["restore_with"] == "immich_restore_assets"
+    server.UPLOAD_LEDGER.add("immich", ASSET, "a.mp4", "0", "created", None, "final", "agent")
     said = json.loads(_as_caller(server, "immich_trash_assets", {"asset_ids": [ASSET]})[0]["text"])
     assert said["recoverable"] is True and said["restore_with"] == "the trash page in Immich"
     # No `force`, which would erase, and nothing sent to /api/trash.
@@ -358,12 +373,147 @@ def test_a_trash_call_takes_asset_ids_only(server, library, ids):
     assert "asset" in said and library.seen == []
 
 
+# --------------------------------------------------------------------- iCloud
+
+FILM = HOST + r"\Trip\Trailer one.mp4"
+
+
+def _icloud(module, **args):
+    return _upload(module, **{"path": FILM, "destination": "icloud", "album_name": None, **args})
+
+
+def _delete(module, path):
+    return _call(module, "immich_delete_file", {"path": path})[0].text
+
+
+def test_icloud_gets_a_copy_and_the_answer_claims_no_more(server, library, videos, icloud):
+    said = _icloud(server)
+    assert said["files"] == [{"path": FILM, "icloud": {
+        "path": CLOUD + r"\Trailer one.mp4", "status": "created"}}]
+    assert "album cannot" in said["icloud_note"] and "not that it reached the phone" in said["icloud_note"]
+    assert (icloud / "Trailer one.mp4").read_bytes() == b"trailer" * 1000
+    assert (videos / "Trip" / "Trailer one.mp4").exists()
+    assert sorted(p.name for p in icloud.iterdir()) == ["IMG_1.mp4", "Trailer one.mp4"]
+    assert library.seen == []
+
+
+def test_both_destinations_in_one_call_and_one_failing_leaves_the_other(server, library, icloud):
+    said = _upload(server, path=FILM, destination="both", filename="IMG_1.mp4")
+    file = said["files"][0]
+    assert file["status"] == "created" and said["album_id"] == ALBUM
+    assert "another file by that name" in file["icloud"]["error"]
+    assert (icloud / "IMG_1.mp4").read_bytes() == b"he shot this"
+
+    library.posts.pop(CHECK)
+    file = _upload(server, path=FILM, destination="both")["files"][0]
+    assert file["error"] and file["icloud"]["status"] == "created"
+
+
+def test_the_same_file_in_icloud_again_is_a_duplicate(server, icloud):
+    assert _icloud(server)["files"][0]["icloud"]["status"] == "created"
+    assert _icloud(server)["files"][0]["icloud"]["status"] == "duplicate"
+    assert len(list(icloud.iterdir())) == 2
+
+
+def test_a_copy_that_breaks_leaves_nothing_behind(server, icloud, monkeypatch):
+    def full(source, part):
+        open(part, "wb").write(b"half")
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(folders.shutil, "copyfile", full)
+    assert "disk full" in _icloud(server)["files"][0]["icloud"]["error"]
+    assert [p.name for p in icloud.iterdir()] == ["IMG_1.mp4"]
+
+
+def test_without_an_icloud_folder_nothing_is_uploaded(load_server, library, videos):
+    module = load_server("full", immich_url=library.url, file_roots="%s=%s" % (HOST, videos))
+    assert "ICLOUD_DIR" in _upload(module, path=FILM, destination="both")
+    assert library.seen == []
+
+
+@pytest.mark.parametrize("roots, icloud", [
+    (r"C:\Users\Me=/me", CLOUD + "=/icloud"),
+    (CLOUD + r"\Sub=/videos", "c:/users/me/pictures/icloud photos/photos=/icloud"),
+    (HOST + "=/data", CLOUD + "=/data/icloud"),
+    (HOST + "=/videos", CLOUD + "=/icloud;D:/x=/x"),
+])
+def test_an_icloud_folder_that_file_roots_reaches_stops_the_start(load_server, roots, icloud):
+    with pytest.raises(SystemExit, match="ICLOUD_DIR"):
+        load_server("full", file_roots=roots, icloud=icloud)
+
+
+def test_only_what_was_uploaded_leaves_the_icloud_folder(server, icloud):
+    mine = CLOUD + r"\Trailer one.mp4"
+    for his in (CLOUD + r"\IMG_1.mp4", str(icloud / "IMG_1.mp4")):
+        assert "left alone" in _delete(server, his)
+        assert "left alone" in _call(server, "immich_move_file",
+                                     {"path": his, "to": HOST + r"\x.mp4"})[0].text
+    assert (icloud / "IMG_1.mp4").read_bytes() == b"he shot this"
+
+    _icloud(server)
+    said = json.loads(_delete(server, mine.upper().replace(".MP4", ".mp4").replace(
+        "TRAILER ONE", "Trailer one")))
+    assert said["deleted"] == mine and "not confirmed" in said["note"]
+    assert not (icloud / "Trailer one.mp4").exists()
+
+    # The same bytes under that name again, put there by him: no longer ours.
+    (icloud / "Trailer one.mp4").write_bytes(b"trailer" * 1000)
+    assert "left alone" in _delete(server, mine)
+
+
+def test_an_upload_that_was_changed_or_was_already_there_is_his(server, icloud):
+    _icloud(server)
+    (icloud / "Trailer one.mp4").write_bytes(b"he edited it")
+    assert "left alone" in _delete(server, CLOUD + r"\Trailer one.mp4")
+
+    (icloud / "his.mp4").write_bytes(b"trailer" * 1000)
+    assert _icloud(server, filename="his.mp4")["files"][0]["icloud"]["status"] == "duplicate"
+    assert "left alone" in _delete(server, CLOUD + r"\his.mp4")
+
+
+def test_an_upload_can_be_moved_out_of_icloud_and_nothing_moved_in(server, videos, icloud):
+    _icloud(server)
+    said = _call(server, "immich_move_file", {"path": FILM, "to": CLOUD + r"\in.mp4"})[0].text
+    assert "not in a folder" in said
+    said = json.loads(_call(server, "immich_move_file", {
+        "path": CLOUD + r"\Trailer one.mp4", "to": HOST + r"\back.mp4"})[0].text)
+    assert said["path"] == HOST + r"\back.mp4" and (videos / "back.mp4").exists()
+    assert not (icloud / "Trailer one.mp4").exists()
+
+
+def test_his_icloud_photos_are_not_a_source(server, library):
+    said = _upload(server, path=CLOUD + r"\IMG_1.mp4")["files"][0]
+    assert "not in a folder" in said["error"] and library.seen == []
+
+
+# ------------------------------------------------------------------ the ledger
+
+def test_every_upload_is_written_down(server, icloud):
+    _upload(server, path=FILM, destination="both", project="masha-40", kind="draft")
+    _upload(server, path=FILM)
+    rows = server.UPLOAD_LEDGER.rows()
+    said = [(r["destination"], r["item"], r["status"], r["project"], r["kind"]) for r in rows]
+    new = "00000001-2222-3333-4444-555555555555"
+    assert said == [("immich", new, "created", "masha-40", "draft"),
+                    ("icloud", CLOUD + r"\Trailer one.mp4", "created", "masha-40", "draft"),
+                    ("immich", new, "duplicate", None, "final")]
+    assert {r["filename"] for r in rows} == {"Trailer one.mp4"}
+    assert all(r["at"] and r["caller"] == "main port" for r in rows)
+
+
+def test_nothing_is_uploaded_when_the_ledger_cannot_be_written(server, library, icloud, tmp_path):
+    server.UPLOAD_LEDGER.path = str(tmp_path)  # a folder
+    assert "Unexpected" in _upload(server, path=FILM, destination="both")
+    assert _uploads(library) == [] and len(list(icloud.iterdir())) == 1
+
+
 # ------------------------------------------------------------ an outside agent
 
 @pytest.mark.parametrize("mode", ["read", "full"])
 def test_an_outside_agent_sees_the_tools_and_they_work_for_it(load_server, library, videos, mode):
     module = load_server(mode, immich_url=library.url, callers=CALLERS,
                          file_roots="%s=%s" % (HOST, videos))
+    library.deletes["/api/assets"] = lambda body: {}
     film = videos / "Trip" / "Trailer one.mp4"
     old, new = HOST + r"\Trip\Trailer one.mp4", HOST + r"\Trip\two.mp4"
     with TestClient(module.private_app) as client:
@@ -382,3 +532,11 @@ def test_an_outside_agent_sees_the_tools_and_they_work_for_it(load_server, libra
         assert film.with_name("two.mp4").exists() and not film.exists()
         ask("immich_delete_file", path=new)
         assert not film.with_name("two.mp4").exists()
+
+        # In Immich, it may take back what an upload created, once, and nothing else.
+        asset = said["files"][0]["asset_id"]
+        assert "Nothing was trashed" in ask("immich_trash_assets", asset_ids=[asset, ASSET])
+        assert library.deleted == []
+        assert json.loads(ask("immich_trash_assets", asset_ids=[asset]))["trashed"] == 1
+        assert "Nothing was trashed" in ask("immich_trash_assets", asset_ids=[asset])
+    assert [r["caller"] for r in module.UPLOAD_LEDGER.rows()] == ["agent"]

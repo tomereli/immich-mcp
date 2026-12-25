@@ -149,9 +149,12 @@ def load_server(monkeypatch, tmp_path):
     """load_server(mode, immich_url) -> a fresh copy of the module."""
 
     def load(mode: str = "read", immich_url: str = "http://127.0.0.1:9", build: str = "",
-             callers: str = "", private_port: str = "3009", file_roots: str = ""):
+             callers: str = "", private_port: str = "3009", file_roots: str = "",
+             icloud: str = ""):
         monkeypatch.setenv("MCP_CALLER_TOKENS", callers)
         monkeypatch.setenv("FILE_ROOTS", file_roots)
+        monkeypatch.setenv("ICLOUD_DIR", icloud)
+        monkeypatch.setenv("UPLOAD_LEDGER", str(tmp_path / "uploads.sqlite"))
         monkeypatch.setenv("MCP_PRIVATE_PORT", private_port)
         monkeypatch.setenv("CATALOG_DB", str(tmp_path / "catalog.sqlite"))
         monkeypatch.setenv("IMMICH_API_KEY", "test-immich-key")

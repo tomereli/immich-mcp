@@ -11,12 +11,14 @@ Stdlib only.
 from __future__ import annotations
 
 import errno
+import hashlib
 import fnmatch
 import ntpath
 import os
 import posixpath
 import re
 import shutil
+import uuid
 from typing import List, NamedTuple, Optional
 
 MEDIA = {".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/x-m4v",
@@ -43,6 +45,7 @@ class Found(NamedTuple):
     real: str    # the file, every link followed
     shown: str   # the same, as the host spells it
     link: bool   # what was named is itself a link
+    root: Root
 
 
 def ending(name: str) -> str:
@@ -67,6 +70,72 @@ def parse(setting: str) -> List[Root]:
             raise ValueError(f"{entry!r} does not name a full path on the host")
         roots.append(Root(flavour.normpath(host), posixpath.normpath(inside)))
     return roots
+
+
+def sha1_of(path: str) -> str:
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha1").hexdigest()
+
+
+def beside(root: Root, name: str) -> str:
+    """The path of `name` directly in a root, as the host spells it."""
+    return (ntpath if root.windows else posixpath).join(root.host, name)
+
+
+def overlap(a: Root, b: Root) -> bool:
+    """Whether one folder is in the other, on the host or in the container."""
+    def within(x: str, y: str) -> bool:
+        x, y = (re.sub(r"[\\/]+", "/", v).rstrip("/").casefold() + "/" for v in (x, y))
+        return x.startswith(y) or y.startswith(x)
+    return within(a.host, b.host) or within(a.inside, b.inside)
+
+
+def _claim(target: Found) -> None:
+    """Take a name that is free, exclusively: a rename alone would replace what is there."""
+    try:
+        os.close(os.open(target.real, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+    except FileExistsError:
+        raise Refused(f"{target.shown} already exists. Nothing was changed.") from None
+
+
+def _onto(source: str, target: Found) -> None:
+    """Rename a file to a free name in the same mount."""
+    _claim(target)
+    try:
+        os.rename(source, target.real)
+    except BaseException:
+        if os.path.exists(source):
+            os.remove(target.real)
+        raise
+
+
+def copy(source: str, target: Found) -> None:
+    """Copy a file to a free name, which it gets only when it is whole."""
+    if os.path.lexists(target.real):
+        _claim(target)  # refuses before any byte is copied
+    part = f"{target.real}.{uuid.uuid4().hex[:8]}.part"
+    try:
+        shutil.copyfile(source, part)
+        try:
+            shutil.copystat(source, part)
+        except OSError:
+            pass
+        _onto(part, target)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
+
+def move(source: Found, target: Found) -> None:
+    """Move a file, never onto something that exists."""
+    os.makedirs(os.path.dirname(target.real), exist_ok=True)
+    try:
+        _onto(source.real, target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        copy(source.real, target)  # two roots are two mounts
+        os.remove(source.real)
 
 
 class Folders:
@@ -108,7 +177,7 @@ class Folders:
             shown = root.host if rest == "." else (
                 ntpath.join(root.host, rest.replace("/", "\\")) if root.windows
                 else posixpath.join(root.host, rest))
-            return Found(real, shown, os.path.islink(candidate.rstrip("/")))
+            return Found(real, shown, os.path.islink(candidate.rstrip("/")), root)
         raise self._outside(path)
 
     def file(self, path: str) -> Found:
@@ -119,7 +188,8 @@ class Folders:
             raise Refused(f"There is no file {found.shown}.")
         return found
 
-    def _own_file(self, path: str) -> Found:
+    def own_file(self, path: str) -> Found:
+        """The file to move or delete: named itself, not through a link to it."""
         found = self.file(path)
         if found.link:
             raise Refused(f"{path!r} is a link to {found.shown}. Name that file itself.")
@@ -141,36 +211,8 @@ class Folders:
         join = ntpath.join if _WINDOWS.match(found.shown) else posixpath.join
         return [join(found.shown, n) for n in names]
 
-    def move(self, path: str, to: str) -> tuple:
-        """Move a file; (old path, new path). Never onto something that exists."""
-        source, target = self._own_file(path), self.resolve(to)
-        check_ending(os.path.basename(target.real))
-        os.makedirs(os.path.dirname(target.real), exist_ok=True)
-        try:
-            # Taken first and exclusively: a rename alone would replace what is there.
-            os.close(os.open(target.real, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
-        except FileExistsError:
-            raise Refused(f"{target.shown} already exists. Nothing was moved.") from None
-        try:
-            try:
-                os.rename(source.real, target.real)
-            except OSError as exc:
-                if exc.errno != errno.EXDEV:
-                    raise
-                # Two roots are two mounts.
-                shutil.copyfile(source.real, target.real)
-                try:
-                    shutil.copystat(source.real, target.real)
-                except OSError:
-                    pass
-                os.remove(source.real)
-        except BaseException:
-            if os.path.exists(source.real):
-                os.remove(target.real)
-            raise
-        return source.shown, target.shown
-
-    def delete(self, path: str) -> str:
-        found = self._own_file(path)
-        os.remove(found.real)
-        return found.shown
+    def target(self, path: str) -> Found:
+        """Where a media file is to go, under a root."""
+        found = self.resolve(path)
+        check_ending(os.path.basename(found.real))
+        return found

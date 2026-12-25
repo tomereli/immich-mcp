@@ -328,32 +328,43 @@ def test_no_aisdlc_code_is_vendored_here():
             assert "AISDLC_SUITE_LOCK" not in f.read_text(encoding="utf-8"), f.name
 
 
-# --------------------------------------------------------------- the Videos folder
+# --------------------------------------------------------- the folders it is given
 
-def test_the_videos_folder_is_mounted_read_and_write(machine, tmp_path, monkeypatch):
-    videos = tmp_path / "Vid$eos"
+@pytest.fixture
+def pc(tmp_path, monkeypatch):
+    videos, icloud = tmp_path / "Vid$eos", tmp_path / "iCloud Photos"
     videos.mkdir()
-    monkeypatch.setattr(autodeploy, "VIDEOS", str(videos))
+    monkeypatch.setattr(autodeploy, "MOUNTS", {"FILE_ROOTS": (str(videos), "/videos"),
+                                               "ICLOUD_DIR": (str(icloud), "/icloud")})
+    return videos, icloud
+
+
+def test_the_folders_are_mounted_read_and_write(machine, tmp_path, pc):
+    videos, icloud = pc
+    icloud.mkdir()
     code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
     assert code == 0, out
     said = autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
-    source = str(videos).replace("$", "$$")
-    assert "FILE_ROOTS: %s" % json.dumps(source + "=/videos") in said
-    assert "source: %s" % json.dumps(source) in said and 'target: "/videos"' in said
+    for setting, source, inside in (("FILE_ROOTS", str(videos).replace("$", "$$"), "/videos"),
+                                    ("ICLOUD_DIR", str(icloud), "/icloud")):
+        assert "%s: %s" % (setting, json.dumps(source + "=" + inside)) in said
+        assert "source: %s\n        target: %s" % (json.dumps(source), json.dumps(inside)) in said
     assert "read_only" not in said
-    assert out["videos"].endswith("is mounted")
+    assert out["folders"] == {str(videos): "mounted", str(icloud): "mounted"}
 
 
-def test_a_machine_without_the_folder_mounts_nothing_and_says_so(machine, tmp_path, monkeypatch):
-    monkeypatch.setattr(autodeploy, "VIDEOS", str(tmp_path / "none"))
+def test_a_folder_that_is_not_here_is_not_mounted_and_the_deploy_says_so(machine, tmp_path, pc):
+    videos, icloud = pc
     code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
     assert code == 0, out
+    assert "ICLOUD_DIR" not in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert "not mounted" in out["folders"][str(icloud)]
+    videos.rmdir()
+    autodeploy.write_limits("x")
     assert "volumes" not in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
-    assert "nothing is mounted" in out["videos"]
 
 
-def test_a_mount_docker_refuses_does_not_stop_the_way_back(machine, tmp_path, monkeypatch):
-    monkeypatch.setattr(autodeploy, "VIDEOS", str(tmp_path))
+def test_a_mount_docker_refuses_does_not_stop_the_way_back(machine, tmp_path, monkeypatch, pc):
     run = machine.run
 
     def refuses_the_mount(args, **kw):
