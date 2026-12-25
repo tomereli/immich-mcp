@@ -4179,6 +4179,14 @@ async def immich_delete_file(
         return _error(exc)
 
 
+async def _to_trash(asset_ids: List[str]) -> None:
+    # force is never sent. Immich defaults to the trash; that is the point.
+    await _request("DELETE", "/api/assets", json={"ids": asset_ids})
+    for asset in asset_ids:
+        # If a person restores it, they chose to keep it.
+        UPLOAD_LEDGER.removed("immich", asset)
+
+
 @caller_mcp.tool(
     name="immich_trash_assets",
     annotations={"title": "Move photos to the Immich trash", "readOnlyHint": False,
@@ -4211,11 +4219,7 @@ async def immich_trash_assets(
             if others:
                 return ("Nothing was trashed: these were not created by immich_upload_file, so "
                         f"they are not an agent's to remove: {', '.join(others)}.")
-        # force is never sent. Immich defaults to the trash; that is the point.
-        await _request("DELETE", "/api/assets", json={"ids": asset_ids})
-        for asset in asset_ids:
-            # If a person restores it, they chose to keep it.
-            UPLOAD_LEDGER.removed("immich", asset)
+        await _to_trash(asset_ids)
         return json.dumps(
             {"trashed": len(asset_ids), "asset_ids": asset_ids, "recoverable": True,
              # A caller has no immich_restore_assets.
@@ -4227,9 +4231,99 @@ async def immich_trash_assets(
         return _error(exc)
 
 
+async def _still_there(draft: Dict[str, Any]) -> bool:
+    """Whether a draft is where it was put, and nobody chose to keep it."""
+    if draft["destination"] == "icloud":
+        try:
+            return os.path.isfile(ICLOUD.resolve(draft["item"]).real)
+        except folders.Refused:  # the folder is set elsewhere now
+            return False
+    try:
+        asset = await _asset(draft["item"])
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (400, 404):  # Immich's answers for one that is gone
+            return False
+        raise
+    return not asset.get("isTrashed") and not asset.get("isFavorite")
+
+
+@caller_mcp.tool(
+    name="cleanup_media",
+    annotations={"title": "Remove drafts that are no longer needed", "readOnlyHint": False,
+                 "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+)
+async def cleanup_media(
+    project: Annotated[str, Field(
+        description="The project the drafts were uploaded for, as given to immich_upload_file.",
+        min_length=1, max_length=80)],
+    dry_run: Annotated[bool, Field(
+        description="true lists what would go and changes nothing.")] = True,
+    confirm: Annotated[Optional[str], Field(
+        description="With dry_run=false: the `confirm` of the list the person said yes to.")] = None,
+) -> str:
+    """List a project's old drafts, and remove them after the person said yes.
+
+    First call it as it is. Show the person the whole list, in words they can read, and ask.
+    ONLY their own yes to that list runs it: then call again with dry_run=false and the
+    list's `confirm`. Never answer for them, and never go on without an answer. When the
+    list has changed since, nothing is removed and there is a new list to show.
+
+    On the list: drafts that a newer upload of the same name replaced ("Trailer v46.mp4"
+    and "Trailer v47.mp4" are one name), and drafts older than 14 days. Never a final,
+    never a favourite in Immich, and never anything immich_upload_file did not put there.
+
+    In Immich they go to the trash and can be restored. From the PC's iCloud Photos folder
+    the file is deleted; what that does on the phone is not confirmed.
+
+    Returns:
+        str: JSON {"project": str, "would_remove": [{"destination", "item", "filename",
+                   "uploaded", "reason"}], "confirm": str when the list is not empty},
+             or, with dry_run=false, {"project": str, "removed": [the same],
+                   "failed": [the same with "error"]}, or an error string.
+    """
+    try:
+        if not project.strip():
+            raise folders.Refused("project is empty.")
+        if not dry_run and not confirm:
+            raise folders.Refused("Nothing was removed: confirm is missing. Call with dry_run=true, "
+                                  "show the person the list, and use its confirm after their yes.")
+        drafts = UPLOAD_LEDGER.old_drafts(project)
+        gate = asyncio.Semaphore(8)
+
+        async def there(draft: Dict[str, Any]) -> bool:
+            async with gate:
+                return await _still_there(draft)
+
+        kept = await asyncio.gather(*(there(d) for d in drafts))
+        drafts = [d for d, is_there in zip(drafts, kept) if is_there]
+        token = ledger.list_token(project, drafts)
+        listed: Dict[str, Any] = {"project": project, "would_remove": drafts,
+                                  **({"confirm": token} if drafts else {})}
+        if dry_run:
+            return json.dumps(listed, ensure_ascii=False, indent=1)
+        if confirm.strip() != token:
+            return json.dumps({"error": "Nothing was removed: this is not the list that was "
+                                        "confirmed. Show the person this one.", **listed},
+                              ensure_ascii=False, indent=1)
+        removed, failed = [], []
+        for draft in drafts:
+            try:
+                if draft["destination"] == "immich":
+                    await _to_trash([draft["item"]])
+                else:
+                    await asyncio.to_thread(_delete_file, draft["item"])
+                removed.append(draft)
+            except Exception as exc:  # noqa: BLE001 - one must not stop the others
+                failed.append({**draft, "error": _error(exc)})
+        return json.dumps({"project": project, "removed": removed, "failed": failed},
+                          ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
 if MCP_MODE == "full":
 
-    # The main port has the same nine.
+    # The main port has the same ten.
     _notes = {t.name: t.annotations for t in caller_mcp._tool_manager.list_tools()}
     mcp.tool(name="immich_create_album",
              annotations=_notes["immich_create_album"])(immich_create_album)
@@ -4249,6 +4343,8 @@ if MCP_MODE == "full":
              annotations=_notes["immich_delete_file"])(immich_delete_file)
     mcp.tool(name="immich_trash_assets",
              annotations=_notes["immich_trash_assets"])(immich_trash_assets)
+    mcp.tool(name="cleanup_media",
+             annotations=_notes["cleanup_media"])(cleanup_media)
 
     @mcp.tool(
         name="immich_catalog_write",
