@@ -24,6 +24,10 @@ and on the private listener, when MCP_CALLER_TOKENS is set:
   private main token  the main token is refused (401)
   private trash       immich_trash_assets, called by name with no asset, is
                       an unknown tool
+  private digest      a sha256: entry is not itself a token (401)
+
+A caller whose token is there only as sha256:HEX is not asked with: this
+machine does not have its token.
 
 It only reads. Nothing here uploads, edits or removes anything in the
 library, and no token is ever printed.
@@ -116,6 +120,12 @@ def caller_tokens(environ=None, inspect=None) -> dict[str, str]:
         setting = container_info.env(info).get("MCP_CALLER_TOKENS", "")
     pairs = (entry.partition("=") for entry in setting.split(","))
     return {name.strip(): token.strip() for name, _, token in pairs if token.strip()}
+
+
+def tokens_and_digests(callers: dict[str, str]) -> tuple[dict, dict]:
+    """The callers whose token is here, and those with only its SHA-256."""
+    digests = {name: t for name, t in callers.items() if t.startswith("sha256:")}
+    return {name: t for name, t in callers.items() if name not in digests}, digests
 
 
 def private_url(environ=None, inspect=None) -> str:
@@ -266,6 +276,8 @@ def check_no_trash(base: str, callers: dict[str, str], http) -> str:
 def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = None,
         private_url: str = "") -> int:
     failed = 0
+    keyed = bool(callers)
+    callers, digests = tokens_and_digests(callers or {})
 
     def report(name: str, why: str) -> None:
         nonlocal failed
@@ -302,13 +314,17 @@ def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = No
            check_answers(server, {"a wrong token": WRONG_TOKEN, "no token": None}, 401))
     if callers:
         report("caller token", check_answers(server, callers, 401))
-    if callers and private_url:
+    if keyed and private_url:
         private = Server(private_url, server.token, http=server.http)
-        report("private port", check_answers(private, callers, 200))
+        if callers:
+            report("private port", check_answers(private, callers, 200))
         report("private main token",
                check_answers(private, {"the main token": server.token}, 401))
-        report("private trash", check_no_trash(private_url, callers, server.http))
-    elif callers and not failed:
+        if callers:
+            report("private trash", check_no_trash(private_url, callers, server.http))
+        if digests:
+            report("private digest", check_answers(private, digests, 401))
+    elif keyed and not failed:
         say("did not run: the private port is not published here, so its checks were not asked")
         return BUSY
 

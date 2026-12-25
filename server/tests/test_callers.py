@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -74,6 +75,23 @@ def test_removing_one_token_leaves_the_others_working(load_server):
         assert _rpc(client, "test-bearer").status_code == 200
 
 
+def _hashed(token: str) -> str:
+    return "sha256:" + hashlib.sha256(token.encode()).hexdigest()
+
+
+def test_a_caller_known_by_its_hash_gets_in_with_the_token_and_not_with_the_hash(load_server):
+    hashed = _hashed("agent-secret")
+    module = load_server("full", callers=f"agent={hashed},other=other-secret")
+    with TestClient(module.private_app) as client:
+        assert _rpc(client, "agent-secret").status_code == 200
+        assert _rpc(client, "other-secret").status_code == 200
+        for wrong in (hashed, hashed[len("sha256:"):], "test-bearer"):
+            assert _rpc(client, wrong).status_code == 401
+    with TestClient(module.app) as client:
+        for wrong in ("agent-secret", hashed):
+            assert _rpc(client, wrong).status_code == 401
+
+
 @pytest.mark.parametrize("callers", ["", " ", " , "])
 def test_no_caller_token_means_no_second_listener(load_server, callers):
     module = load_server("full", callers=callers)
@@ -88,6 +106,9 @@ def test_no_caller_token_means_no_second_listener(load_server, callers):
     ("agent=agent-secret,other=agent-secret", "3009"),
     ("agent=test-bearer", "3009"),                  # would open the main port
     ("agent=agent secret", "3009"),
+    ("agent=sha256:agent-secret", "3009"),          # not a hash
+    ("agent=" + _hashed("test-bearer"), "3009"),    # would open the main port too
+    ("agent=agent-secret,other=" + _hashed("agent-secret"), "3009"),
     ("agent=agent-secret", ""),
     ("agent=agent-secret", "no"),
     ("agent=agent-secret", "3000"),                 # the main port
