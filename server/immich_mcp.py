@@ -21,6 +21,7 @@ import asyncio
 import base64
 import contextvars
 import copy
+import difflib
 import hashlib
 import hmac
 import io
@@ -314,6 +315,7 @@ def _summarise(asset: Dict[str, Any]) -> Dict[str, Any]:
         "taken_at_local": _local_iso(taken, asset.get("localDateTime")),
         "days_ago": _days_ago(taken),
         "type": "video" if asset.get("type") == "VIDEO" else "image",
+        "is_favorite": bool(asset.get("isFavorite")),
         **_place(asset.get("exifInfo") or {}),
     }
 
@@ -753,7 +755,7 @@ async def immich_get_image(
 async def immich_get_asset_metadata(
     asset_id: Annotated[str, Field(description="Asset id from immich_list_assets.")],
 ) -> str:
-    """Get one asset's date, dimensions, size and album membership without fetching pixels.
+    """Get one asset's date, dimensions, size, people and albums without fetching pixels.
 
     Use when the date or size is all that is needed — it costs a fraction of
     immich_get_image.
@@ -767,6 +769,8 @@ async def immich_get_asset_metadata(
           "width": int|null, "height": int|null, "file_size_bytes": int|null,
           "camera": str|null, "city", "state", "country": str|null,
           "latitude", "longitude": float|null,
+          "is_favorite": bool,
+          "people": [{"person_id": str, "name": str|null}],
           "albums": [{"album_id": str, "name": str}]
         }
     """
@@ -795,6 +799,10 @@ async def immich_get_asset_metadata(
             "file_size_bytes": exif.get("fileSizeInByte"),
             "camera": exif.get("model"),
             **_place(exif),
+            "is_favorite": bool(meta.get("isFavorite")),
+            # A face Immich grouped and nobody named has an empty name.
+            "people": [{"person_id": p.get("id"), "name": p.get("name") or None}
+                       for p in meta.get("people") or []],
             "albums": [{"album_id": a.get("id"), "name": a.get("albumName")} for a in albums],
         }
 
@@ -1853,10 +1861,91 @@ async def _search_page(path: str, body: Dict[str, Any], excluded: set,
     return page, (offset + len(page) if has_more else None)
 
 
+# Most place names a note lists; past it, the ones spelled most like what was asked.
+PLACES_LISTED = 60
+
+
+async def _unknown_place(body: Dict[str, Any]) -> Optional[str]:
+    """What Immich calls its countries, states or cities, when `body` names one it
+    does not have; None when it knows them all."""
+    for kind, plural in (("country", "countries"), ("state", "states"), ("city", "cities")):
+        asked = body.get(kind)
+        if not asked:
+            continue
+        params = {"type": kind, "includeNull": "false"}
+        if kind != "country" and body.get("country"):
+            params["country"] = body["country"]
+        try:
+            known = await _get_json("/api/search/suggestions", params=params)
+        except Exception:  # noqa: BLE001 - the hint is a nicety, the answer stands
+            return None
+        if not isinstance(known, list):
+            return None
+        if asked in known:
+            continue
+        names = sorted(str(k) for k in known if k)
+        inside = f" in {body['country']}" if "country" in params else ""
+        said = f"Immich has no {kind} called {asked!r}{inside}. "
+        if len(names) <= PLACES_LISTED:
+            return said + f"The {plural} it knows{inside}: {', '.join(names) or 'none'}."
+        folded = {n.casefold(): n for n in names}
+        near = [n for n in names if asked.casefold() in n.casefold()][:PLACES_LISTED] or [
+            folded[f] for f in difflib.get_close_matches(asked.casefold(), folded, n=10)]
+        return said + f"It knows {len(names)} {plural}{inside}" + (
+            f"; the closest: {', '.join(near)}." if near else ", none spelled like it.")
+    return None
+
+
+@mcp.tool(
+    name="immich_list_people",
+    annotations={
+        "title": "The people named in Immich",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def immich_list_people() -> str:
+    """Every person with a name in Immich, for the person and people arguments of
+    immich_search.
+
+    Immich groups faces by itself; a person has a name once somebody typed one in
+    its People page. `unnamed` counts the groups still without one: when somebody
+    is missing here, that is where they are.
+
+    Returns:
+        str: JSON with schema
+        {"count": int, "unnamed": int,
+         "people": [{"person_id": str, "name": str, "is_hidden": bool}]}
+    """
+    try:
+        found: List[Dict[str, Any]] = []
+        page = 1
+        while True:
+            data = await _get_json("/api/people", params={
+                "withHidden": "true", "page": page, "size": IMMICH_SEARCH_PAGE_MAX})
+            people = data.get("people") or []
+            found.extend(people)
+            if not data.get("hasNextPage") or not people:
+                break
+            page += 1
+        named = sorted((p for p in found if (p.get("name") or "").strip()),
+                       key=lambda p: p["name"].casefold())
+        return json.dumps({
+            "count": len(named),
+            "unnamed": len(found) - len(named),
+            "people": [{"person_id": p.get("id"), "name": p["name"],
+                        "is_hidden": bool(p.get("isHidden"))} for p in named],
+        }, ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
 @mcp.tool(
     name="immich_search",
     annotations={
-        "title": "Search the Immich library by text, place, person and date",
+        "title": "Search the Immich library by text, place, person, favourite and date",
         "readOnlyHint": True,
         "destructiveHint": False,
         "idempotentHint": True,
@@ -1876,8 +1965,19 @@ async def immich_search(
     city: Annotated[Optional[str], Field(
         description="City exactly as Immich stores it, e.g. 'Prague'."
     )] = None,
+    state: Annotated[Optional[str], Field(
+        description="State, province or region exactly as Immich stores it, e.g. "
+                    "'Bavaria'. Covers a wide area whose photos carry many city names."
+    )] = None,
     person: Annotated[Optional[str], Field(
         description="A person's name as named in Immich's People page, or a person id."
+    )] = None,
+    people: Annotated[Optional[List[str]], Field(
+        description="Several names or person ids from immich_list_people; only assets with "
+                    "ALL of them in the same picture."
+    )] = None,
+    favorite: Annotated[Optional[bool], Field(
+        description="true for favourites only, false for everything that is not one."
     )] = None,
     taken_after: Annotated[Optional[str], Field(
         description="ISO date or datetime; only assets taken at or after it."
@@ -1910,8 +2010,11 @@ async def immich_search(
     With a query, results are ranked by how well they match it (CLIP), inside
     whatever the other arguments allow. Without one, they come newest first.
 
-    country and city must match Immich's own strings. When a country Immich does
-    not know returns nothing, the answer carries a note listing the ones it does.
+    "All my favourite videos of the two of them" is favorite=true, type="video",
+    people=["Masha", "Dana"].
+
+    country, state and city must match Immich's own strings. When one Immich does
+    not know returns nothing, the answer carries a note with the ones it does.
 
     Each entry's asset_id feeds immich_get_image (photos) or
     immich_get_video_frames (videos).
@@ -1929,6 +2032,7 @@ async def immich_search(
           "assets": [
             {"asset_id": str, "filename": str, "taken_at": str,
              "taken_at_local": str|null, "days_ago": int, "type": "image"|"video",
+             "is_favorite": bool,
              "city", "state", "country": str|null, "latitude", "longitude": float|null}
           ]
         }
@@ -1942,8 +2046,12 @@ async def immich_search(
             body["query"] = text
         if country and country.strip():
             body["country"] = country.strip()
+        if state and state.strip():
+            body["state"] = state.strip()
         if city and city.strip():
             body["city"] = city.strip()
+        if favorite is not None:
+            body["isFavorite"] = favorite
         after = _search_time(taken_after, "taken_after", end_of_day=False)
         before = _search_time(taken_before, "taken_before", end_of_day=True)
         if after:
@@ -1954,8 +2062,10 @@ async def immich_search(
             body["albumIds"] = [album_id.strip()]
         if type is not None:
             body["type"] = "VIDEO" if type == AssetKind.VIDEO else "IMAGE"
-        if person and person.strip():
-            body["personIds"] = [await _person_id(person.strip())]
+        who = [p.strip() for p in [person, *(people or [])] if p and p.strip()]
+        if who:
+            # Each once: Immich counts distinct people against the ids it was sent.
+            body["personIds"] = list(dict.fromkeys([await _person_id(p) for p in who]))
 
         if not text:
             body["order"] = "desc"
@@ -1973,17 +2083,10 @@ async def immich_search(
             "assets": [_summarise(a) for a in page],
         }
 
-        if not page and offset == 0 and body.get("country"):
-            try:
-                known = await _get_json("/api/search/suggestions",
-                                        params={"type": "country", "includeNull": "false"})
-            except Exception:  # noqa: BLE001 - the hint is a nicety, the answer stands
-                known = None
-            if isinstance(known, list) and body["country"] not in known:
-                answer["note"] = (
-                    f"Immich has no country called {body['country']!r}. "
-                    f"The countries it knows: {', '.join(sorted(str(c) for c in known if c))}."
-                )
+        if not page and offset == 0:
+            note = await _unknown_place(body)
+            if note:
+                answer["note"] = note
         return json.dumps(answer, ensure_ascii=False, indent=1)
     except SearchRefused as exc:
         return str(exc)
