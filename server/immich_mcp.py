@@ -94,6 +94,16 @@ if not MCP_BEARER_TOKEN:
 PORT = int(os.environ.get("PORT", "3000"))
 
 
+def _sha256(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _digest(entry: str) -> str:
+    """The SHA-256 of a caller's token, which the setting holds as it is or as
+    sha256:HEX. With the second, this machine never has the token."""
+    return entry[len("sha256:"):] if entry.startswith("sha256:") else _sha256(entry)
+
+
 def _caller_tokens(setting: str) -> Dict[str, str]:
     """{caller: token} from "name=token,name=token".
 
@@ -111,10 +121,13 @@ def _caller_tokens(setting: str) -> Dict[str, str]:
         if not re.fullmatch(r"[!-~]+", token):
             raise SystemExit(f"MCP_CALLER_TOKENS: the token of entry {at} has a character that "
                              "cannot travel in a header. Use letters and digits.")
-        if token in callers.values():
+        if token.startswith("sha256:") and not re.fullmatch(r"sha256:[0-9a-f]{64}", token):
+            raise SystemExit(f"MCP_CALLER_TOKENS: entry {at} starts with sha256: and is not "
+                             "followed by 64 small hex digits.")
+        if _digest(token) in map(_digest, callers.values()):
             raise SystemExit(f"MCP_CALLER_TOKENS: entry {at} has another caller's token, so "
                              "neither could be revoked alone.")
-        if token == MCP_BEARER_TOKEN:
+        if _digest(token) == _sha256(MCP_BEARER_TOKEN):
             raise SystemExit(f"MCP_CALLER_TOKENS: entry {at} is MCP_BEARER_TOKEN, which opens "
                              "the main port. Give the caller a token of its own.")
         callers[name] = token
@@ -3988,18 +4001,18 @@ if MCP_MODE == "full":
 OPEN_PATHS = frozenset({"/healthz"})
 
 
-def _is_one_of(given: str, tokens: List[str]) -> bool:
-    return any([hmac.compare_digest(given.encode(), t.encode()) for t in tokens])
+def _is_one_of(given: str, digests: List[str]) -> bool:
+    return any([hmac.compare_digest(_sha256(given), d) for d in digests])
 
 
 class BearerAuth(BaseHTTPMiddleware):
     """The tunnel URL is guessable in principle; this makes knowing it insufficient.
 
-    Each listener takes its own `tokens` and no other's."""
+    Each listener takes its own tokens, held as their SHA-256, and no other's."""
 
-    def __init__(self, app, tokens: List[str], allow_query: bool = False):
+    def __init__(self, app, digests: List[str], allow_query: bool = False):
         super().__init__(app)
-        self.tokens = tokens
+        self.digests = digests
         self.allow_query = allow_query
 
     async def dispatch(self, request, call_next):
@@ -4013,13 +4026,13 @@ class BearerAuth(BaseHTTPMiddleware):
             return JSONResponse({"error": "not_found"}, status_code=404)
 
         header = request.headers.get("authorization", "")
-        if header.startswith("Bearer ") and _is_one_of(header[7:], self.tokens):
+        if header.startswith("Bearer ") and _is_one_of(header[7:], self.digests):
             return await call_next(request)
 
         # Fallback for clients that cannot attach a custom header. Off by default:
         # tokens in query strings leak into proxy and server logs, so only enable
         # this if the connector UI leaves no other option.
-        if self.allow_query and _is_one_of(request.query_params.get("token", ""), self.tokens):
+        if self.allow_query and _is_one_of(request.query_params.get("token", ""), self.digests):
             return await call_next(request)
 
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -4032,13 +4045,13 @@ async def _healthz(_request):
 
 app = mcp.streamable_http_app()
 app.router.routes.append(Route("/healthz", _healthz))
-app.add_middleware(BearerAuth, tokens=[MCP_BEARER_TOKEN], allow_query=ALLOW_QUERY_TOKEN)
+app.add_middleware(BearerAuth, digests=[_sha256(MCP_BEARER_TOKEN)], allow_query=ALLOW_QUERY_TOKEN)
 
 # The private listener: /mcp and nothing else, a token in the header and never in the URL.
 private_app = None
 if CALLER_TOKENS:
     private_app = caller_mcp.streamable_http_app()
-    private_app.add_middleware(BearerAuth, tokens=list(CALLER_TOKENS.values()))
+    private_app.add_middleware(BearerAuth, digests=[_digest(t) for t in CALLER_TOKENS.values()])
 
 
 class RedactToken(logging.Filter):

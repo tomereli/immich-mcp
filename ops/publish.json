@@ -1,0 +1,3 @@
+{
+  "serve": {"https": 8453, "path": "/immich/mcp", "target": "http://127.0.0.1:3103/mcp"}
+}

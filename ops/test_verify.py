@@ -159,7 +159,7 @@ class FakePrivate:
                                 "result": result}).encode(), "application/json"
 
 
-def _run_with_caller(main=None, private=None, private_url=PRIVATE):
+def _run_with_caller(main=None, private=None, private_url=PRIVATE, callers=None):
     main, private = main or FakeServer(), private or FakePrivate()
 
     def http(method, url, *rest):
@@ -167,7 +167,7 @@ def _run_with_caller(main=None, private=None, private_url=PRIVATE):
 
     lines = []
     code = verify.run(verify.Server(MAIN, TOKEN, http=http), SHA,
-                      lines.append, callers={"agent": CALLER}, private_url=private_url)
+                      lines.append, callers=callers or {"agent": CALLER}, private_url=private_url)
     assert CALLER not in "\n".join(lines) and TOKEN not in "\n".join(lines)
     return code, lines
 
@@ -180,6 +180,26 @@ def test_a_caller_token_that_opens_the_private_port_only_is_green():
         assert "ok   " + name in lines
     # Even a server that has the tool is asked to trash nothing.
     assert private.called == [{"name": "immich_trash_assets", "arguments": {"asset_ids": []}}]
+
+
+DIGEST = "sha256:" + "c" * 64
+
+
+def test_a_caller_known_by_its_hash_is_not_asked_with_and_the_hash_opens_nothing():
+    code, lines = _run_with_caller(callers={"agent": CALLER, "far": DIGEST})
+    assert code == 0, lines
+    assert "ok   private port" in lines and "ok   private digest" in lines
+    code, lines = _run_with_caller(callers={"far": DIGEST})
+    assert code == 0, lines
+    assert "ok   private main token" in lines and "ok   private port" not in lines
+
+
+def test_a_hash_that_opens_the_private_port_is_red():
+    code, lines = _run_with_caller(
+        private=FakePrivate(takes=("Bearer " + CALLER, "Bearer " + DIGEST)),
+        callers={"agent": CALLER, "far": DIGEST})
+    assert code == 1
+    assert "FAIL private digest: far got HTTP 200, not 401" in lines
 
 
 def test_a_private_port_that_refuses_a_caller_token_is_red():

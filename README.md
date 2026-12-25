@@ -211,11 +211,14 @@ MCP_PRIVATE_PORT=3001
 
 - A caller token works on `MCP_PRIVATE_PORT` only, as `Authorization: Bearer <token>`, never in the URL. The main port answers it 401, and the private port answers `MCP_BEARER_TOKEN` 401.
 - Removing one entry and recreating the container revokes that caller and no other.
+- `agent=sha256:<64 hex digits>` holds the SHA-256 of a token instead of the token. The caller makes a long random token, keeps it, and sends only the hash, so the token never travels. The hash itself opens nothing.
 - With `MCP_CALLER_TOKENS` empty there is no second listener. A malformed entry, a repeated name or token, a missing `MCP_PRIVATE_PORT`, or one equal to `PORT` stops the server at start; the message never quotes a token.
 
 Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album` and `immich_tag_assets`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
 
 Publish the private port on loopback or a private network, not through the Funnel.
+
+`ops/caller_key.py` does this on the machine that runs the server, for a container `docker compose` started: `status`, `add NAME --sha256 HEX` and `revoke NAME`. It edits the one line in the running project's `.env`, publishes the private listener on `127.0.0.1:3103`, recreates the container, runs `ops/verify.py`, and puts everything back if any of that fails. `ops/publish.json` is the `tailscale serve` line for that port: the tailnet only.
 
 `immich_tag_assets` needs an Immich API key with the `tag.create`, `tag.asset` and `asset.update` permissions. This server writes no file, but Immich itself does: it records an asset's tags in an `.xmp` sidecar next to the original.
 
