@@ -69,7 +69,7 @@ const show = () => {
   for (const b of document.querySelectorAll(".love")) b.setAttribute("aria-pressed", loved.has(+b.dataset.n));
   $("count").textContent = say.count.replace("#", loved.size);
   $("copy").disabled = $("send").disabled = !loved.size;
-  $("note").textContent = "";
+  $("note").textContent = loved.size ? words() : "";
 };
 for (const [i, item] of items.entries()) {
   const n = i + 1, label = item.label;
@@ -90,7 +90,6 @@ globalThis.claude?.use?.("room").then(async room => {
   $("send").hidden = can !== "available";
   const deliver = "userActivation" in MessageEvent.prototype ? "send" : "stage";
   $("send").onclick = () => {
-    $("note").textContent = "";
     room.sendToClaudeSession({choice: words()}, {deliver})
       .then(() => { $("note").textContent = say.sent; }, () => { $("note").textContent = say.failed + " " + words(); });
   };
