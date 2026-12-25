@@ -13,7 +13,7 @@
       IMMICH_URL: http://immich-server:2283
       IMMICH_API_KEY: ${IMMICH_API_KEY}
       MCP_BEARER_TOKEN: ${MCP_BEARER_TOKEN}
-      # read | full — see .env.example. Neither mode can delete.
+      # read | full — see .env.example. Neither mode can erase an asset in Immich.
       MCP_MODE: read
       # Optional: named in the "Immich is unreachable" message.
       IMMICH_HOST_HINT: ${IMMICH_HOST_HINT:-}
@@ -30,6 +30,10 @@
       TRANSCRIBE_THREADS: 4
       # The soundtrack tools read music from here. Read-only: nothing writes to it.
       MUSIC_DIR: /music
+      # The folders immich_upload_file, immich_move_file and immich_delete_file work
+      # in: HOST=/container, with ; between two. Mount each below. Empty: none.
+      # FILE_ROOTS: C:/Users/me/Videos=/videos
+      IMMICH_WEB_URL: ${IMMICH_WEB_URL:-}
       # immich_sync_google_album remembers the albums it synced here, on the
       # /models volume, so a call without a url can re-sync them all.
       # GOOGLE_SYNC_STATE: /models/google-albums.json
@@ -38,6 +42,7 @@
     volumes:
       - ./immich-mcp-models:/models
       - ${MUSIC_FOLDER:-./music}:/music:ro
+      # - C:/Users/me/Videos:/videos   # read and write, for FILE_ROOTS
     ports:
       - '3000:3000'
       # The private listener, on loopback only. Never put it behind a public tunnel.

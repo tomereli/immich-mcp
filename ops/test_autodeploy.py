@@ -326,3 +326,44 @@ def test_no_aisdlc_code_is_vendored_here():
     for f in ops.glob("*.py"):
         if f.name != Path(__file__).name:
             assert "AISDLC_SUITE_LOCK" not in f.read_text(encoding="utf-8"), f.name
+
+
+# --------------------------------------------------------------- the Videos folder
+
+def test_the_videos_folder_is_mounted_read_and_write(machine, tmp_path, monkeypatch):
+    videos = tmp_path / "Vid$eos"
+    videos.mkdir()
+    monkeypatch.setattr(autodeploy, "VIDEOS", str(videos))
+    code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
+    assert code == 0, out
+    said = autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    source = str(videos).replace("$", "$$")
+    assert "FILE_ROOTS: %s" % json.dumps(source + "=/videos") in said
+    assert "source: %s" % json.dumps(source) in said and 'target: "/videos"' in said
+    assert "read_only" not in said
+    assert out["videos"].endswith("is mounted")
+
+
+def test_a_machine_without_the_folder_mounts_nothing_and_says_so(machine, tmp_path, monkeypatch):
+    monkeypatch.setattr(autodeploy, "VIDEOS", str(tmp_path / "none"))
+    code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
+    assert code == 0, out
+    assert "volumes" not in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert "nothing is mounted" in out["videos"]
+
+
+def test_a_mount_docker_refuses_does_not_stop_the_way_back(machine, tmp_path, monkeypatch):
+    monkeypatch.setattr(autodeploy, "VIDEOS", str(tmp_path))
+    run = machine.run
+
+    def refuses_the_mount(args, **kw):
+        if [str(a) for a in args[:2]] == ["docker", "compose"] \
+                and "volumes" in autodeploy.LIMITS_FILE.read_text(encoding="utf-8"):
+            machine.calls.append([str(a) for a in args])
+            return machine.done(args, code=1, err="mount denied")
+        return run(args, **kw)
+
+    monkeypatch.setattr(autodeploy, "_run", refuses_the_mount)
+    code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
+    assert code == 1 and "did not start" in out["summary"]
+    assert machine.running == OLD and out["live"] == OLD

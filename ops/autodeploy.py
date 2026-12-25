@@ -20,7 +20,8 @@ service runs, and the service is recreated with `up -d --no-deps --no-build
 <service>`: one container, never immich-server, its database or anything
 else in a project. Nothing is ever taken `down`. Every `up` adds an override,
 ops/compose-limits.yml, that holds the service to LIMITS (4 cores, 4 GB, no
-swap), whatever the compose file it came from says.
+swap) and gives it the Videos folder of this machine (VIDEOS) at /videos, read
+and write, whatever the compose file it came from says.
 
 **The suite ran on GitHub's hosted runner** (this repository is public, so
 nobody's pull request runs on the PC). This reads the `suite` check on the
@@ -78,6 +79,10 @@ CHECKS_DIR = ".rollback-checks"
 # whole WSL VM, which then swaps onto C:. Swap equal to memory: no swap at all,
 # so a runaway is killed inside the container.
 LIMITS = {"cpus": "4", "mem_limit": "4g", "memswap_limit": "4g"}
+# The folder immich_upload_file and its siblings work in (FILE_ROOTS). Not on this
+# machine: no mount, and the deploy says so.
+VIDEOS = os.environ.get("IMMICH_MCP_VIDEOS", "").strip() or "C:/Users/Tomer/Videos"
+VIDEOS_INSIDE = "/videos"
 LIMITS_FILE = REPO_ROOT / "ops" / "compose-limits.yml"
 
 BUILD_TIMEOUT = 1800.0
@@ -156,24 +161,36 @@ def service_of(container: str = CONTAINER) -> dict:
             "image_id": info.get("Image") or "", "url": "http://127.0.0.1:%s" % port}
 
 
-def write_limits(service: str, path: Path | None = None) -> Path:
-    """The compose override that boxes the service in: LIMITS, under its name."""
+def has_videos() -> bool:
+    return Path(VIDEOS).is_dir()
+
+
+def write_limits(service: str, path: Path | None = None, videos: bool = True) -> Path:
+    """The compose override that boxes the service in: LIMITS, under its name,
+    and the one folder of this machine it may change files in."""
     path = path or LIMITS_FILE
     lines = ["# Written by ops/autodeploy.py on every deploy; edit LIMITS there.",
              "services:", "  %s:" % json.dumps(service)]
     lines += ["    %s: %s" % (k, json.dumps(v)) for k, v in LIMITS.items()]
+    if videos and has_videos():
+        source = VIDEOS.replace("$", "$$")  # compose fills in a bare $
+        lines += ["    environment:",
+                  "      FILE_ROOTS: %s" % json.dumps(source + "=" + VIDEOS_INSIDE),
+                  "    volumes:", "      - type: bind",
+                  "        source: %s" % json.dumps(source),
+                  "        target: %s" % json.dumps(VIDEOS_INSIDE)]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
-def compose_up(svc: dict) -> subprocess.CompletedProcess:
+def compose_up(svc: dict, videos: bool = True) -> subprocess.CompletedProcess:
     """Recreate the one service from the image already tagged for it, under
     LIMITS. Compose records the override among the container's config files,
     so it is dropped from what the labels say and written afresh."""
     args = ["docker", "compose", "-p", svc["project"], "--project-directory", svc["workdir"]]
     # Windows paths in the labels, whatever this runs on: split on \ and / both
     files = [f for f in svc["files"] if PureWindowsPath(f).name != LIMITS_FILE.name]
-    files.append(str(write_limits(svc["service"])))
+    files.append(str(write_limits(svc["service"], videos=videos)))
     for f in files:
         args += ["-f", f]
     args += ["up", "-d", "--no-deps", "--no-build", "--force-recreate", svc["service"]]
@@ -410,6 +427,9 @@ def _with_the_build(repo: Path, svc: dict, sha: str, before: dict, out: dict,
         out["detail"] = (built.stderr or "").strip()[-600:]
         return 1, out
 
+    out["videos"] = VIDEOS + (" is mounted" if has_videos()
+                              else " is not a folder here, so nothing is mounted")
+    log(out["videos"])
     up = compose_up(svc)
     if up.returncode != 0 or not wait_for(svc, sha):
         out["summary"] = ("the new container did not start" if up.returncode
@@ -440,7 +460,9 @@ def _roll_back(repo: Path, svc: dict, before: dict, out: dict, log) -> dict:
     real = sha if _SHA.fullmatch(sha) else ""
     restored = _run(["docker", "tag", svc["image"] + ":previous",
                      svc["image"] + ":latest"]).returncode == 0
-    back = restored and compose_up(svc).returncode == 0
+    # The mount itself may be what stopped the new container: the old one comes back without.
+    back = restored and (compose_up(svc).returncode == 0
+                         or compose_up(svc, videos=False).returncode == 0)
     answering = back and wait_for(svc, real)
     own = checks_of(repo, real) if answering and real else None
     try:

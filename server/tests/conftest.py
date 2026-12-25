@@ -29,9 +29,9 @@ class FakeImmich:
     """GET /api/assets/<id> is the JSON put in `assets`; GET
     /api/assets/<id>/original is the file put in `files`, with Range, the
     way Immich serves it. Any other GET is answered by `gets[path](query)`, a
-    POST by `posts[path](body)` and a PUT by `puts[path](body)`, each called
-    with what the request carried; `posted` and `put` record them as (path,
-    body). A multipart body is {"multipart": <raw bytes>}. Every request must
+    POST by `posts[path](body)`, a PUT by `puts[path](body)` and a DELETE by
+    `deletes[path](body)`, each called with what the request carried; `posted`,
+    `put` and `deleted` record them as (path, body). A multipart body is {"multipart": <raw bytes>}. Every request must
     carry the API key."""
 
     def __init__(self, key: str):
@@ -43,6 +43,8 @@ class FakeImmich:
         self.posted: list[tuple[str, dict]] = []
         self.puts: dict = {}
         self.put: list[tuple[str, dict]] = []
+        self.deletes: dict = {}
+        self.deleted: list[tuple[str, dict]] = []
         self.seen: list[str] = []
         fake = self
 
@@ -74,6 +76,9 @@ class FakeImmich:
 
             def do_PUT(self):
                 return self._answer(fake.puts, fake.put)
+
+            def do_DELETE(self):
+                return self._answer(fake.deletes, fake.deleted)
 
             def do_GET(self):
                 fake.seen.append(self.path)
@@ -144,8 +149,9 @@ def load_server(monkeypatch, tmp_path):
     """load_server(mode, immich_url) -> a fresh copy of the module."""
 
     def load(mode: str = "read", immich_url: str = "http://127.0.0.1:9", build: str = "",
-             callers: str = "", private_port: str = "3009"):
+             callers: str = "", private_port: str = "3009", file_roots: str = ""):
         monkeypatch.setenv("MCP_CALLER_TOKENS", callers)
+        monkeypatch.setenv("FILE_ROOTS", file_roots)
         monkeypatch.setenv("MCP_PRIVATE_PORT", private_port)
         monkeypatch.setenv("CATALOG_DB", str(tmp_path / "catalog.sqlite"))
         monkeypatch.setenv("IMMICH_API_KEY", "test-immich-key")

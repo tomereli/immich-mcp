@@ -2,7 +2,7 @@
 
 An MCP server over a self-hosted [Immich](https://immich.app) library that hands a model **actual pixels** — a real MCP image content block, resized and JPEG-encoded — instead of a URL it cannot fetch.
 
-Read-only by default. Nothing in it can delete, in any mode.
+Read-only by default. Nothing in it can erase an asset in Immich, in any mode.
 
 ```
 you: "has the hoya put out new growth since June?"
@@ -47,6 +47,9 @@ you: "has the hoya put out new growth since June?"
 | `immich_update_album` | rename an album or change its description | full |
 | `immich_remove_from_album` | take assets out of an album; they stay in the library | full |
 | `immich_delete_album` | delete an album; its photographs stay in the library | full |
+| `immich_upload_file` | upload photos and videos that are on this machine's disk into an album **by name**: one path, several, or a folder and a glob; returns a link to each | full |
+| `immich_move_file` | move or rename a media file on this machine's disk, never onto an existing one | full |
+| `immich_delete_file` | delete a media file from this machine's disk, for good | full |
 | `immich_trash_assets` | move photos to Immich's trash — recoverable | full |
 | `immich_restore_assets` | bring them back out of the trash | full |
 
@@ -59,6 +62,8 @@ That is a property of the code, not a promise about prompting. Immich's asset-de
 Deleting an album deletes the label, not the contents; Immich albums are tags rather than folders, so the assets outlive them. Emptying the trash for real is left to Immich's own interface, where a human does it deliberately.
 
 The reasoning: an agent can be talked into things, and "clean that up" is genuinely ambiguous. Making the worst case cost a click to undo is cheaper than making the tool descriptions eloquent.
+
+The exception is outside Immich: `immich_delete_file` deletes a media file from the disk for good, only in the folders `FILE_ROOTS` names. With `FILE_ROOTS` empty there are none.
 
 Every entry carries `days_ago` alongside the timestamp, so a model comparing dates never has to do arithmetic it might get wrong.
 
@@ -88,6 +93,23 @@ Roughly 13× smaller and universally decodable, with no image format work done a
 The visible consequence is that `max_dimension` is **capped at 1440**. That is not a limitation worth removing — going above it would mean decoding HEIC to gain detail nobody needs.
 
 One subtlety that is easy to get wrong: return the mimeType that matches the **bytes you actually send**, not the asset's original mimeType. A JPEG labelled `image/heic` fails to render and looks like a server bug.
+
+---
+
+## Files already on this machine
+
+A finished video is often on the disk of the machine that runs Immich. `immich_upload_file` has the server read it from there, so a large file never passes through a model:
+
+```
+immich_upload_file(album_name="Trip", path="C:\\Users\\me\\Videos\\Trip\\Trailer.mp4")
+immich_upload_file(album_name="Trip", folder="C:\\Users\\me\\Videos\\Trip", glob="*Story*.mp4")
+  -> {"album_id", "album_name", "files": [{"path", "asset_id", "status": "created"|"duplicate", "link"}]}
+```
+
+- **Where.** `FILE_ROOTS` is `HOST=/container`, with `;` between two: the folder as the host spells it, and where it is mounted in the container, read and write. A caller cannot change it. Every path is resolved first, `..` and links included, and refused outside those folders. Empty: these tools refuse everything. `ops/autodeploy.py` mounts the Videos folder of the machine it deploys on (`IMMICH_MCP_VIDEOS`) at `/videos` and sets `FILE_ROOTS` to match.
+- **What.** mp4, mov, m4v, jpg, jpeg, png and heic; nothing else is uploaded, moved or deleted, and a file cannot be moved to another ending.
+- **Twice.** A file whose checksum Immich holds is not sent again: it comes back as `duplicate` with the existing id, and is put in the album. `in_trash` says that Immich has it in its trash.
+- **The link** starts with `IMMICH_WEB_URL`, else the external domain set in Immich, else `https://my.immich.app`, Immich's own redirect to a person's server.
 
 ---
 
@@ -243,13 +265,13 @@ MCP_PRIVATE_PORT=3001
 - `agent=sha256:<64 hex digits>` holds the SHA-256 of a token instead of the token. The caller makes a long random token, keeps it, and sends only the hash, so the token never travels. The hash itself opens nothing.
 - With `MCP_CALLER_TOKENS` empty there is no second listener. A malformed entry, a repeated name or token, a missing `MCP_PRIVATE_PORT`, or one equal to `PORT` stops the server at start; the message never quotes a token.
 
-Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page` and `immich_catalog_pick`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
+Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page`, `immich_catalog_pick`, `immich_upload_file`, `immich_move_file`, `immich_delete_file` and `immich_trash_assets`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
 
 Publish the private port on loopback or a private network, not through the Funnel.
 
 `ops/caller_key.py` does this on the machine that runs the server, for a container `docker compose` started: `status`, `add NAME --sha256 HEX` and `revoke NAME`. It edits the one line in the running project's `.env`, publishes the private listener on `127.0.0.1:3103`, recreates the container, runs `ops/verify.py`, and puts everything back if any of that fails. `ops/publish.json` is the `tailscale serve` line for that port: the tailnet only.
 
-`immich_tag_assets` needs an Immich API key with the `tag.create`, `tag.asset` and `asset.update` permissions. This server writes no file, but Immich itself does: it records an asset's tags in an `.xmp` sidecar next to the original.
+`immich_tag_assets` needs an Immich API key with the `tag.create`, `tag.asset` and `asset.update` permissions. Tagging writes no file here, but Immich itself does: it records an asset's tags in an `.xmp` sidecar next to the original.
 
 ### Why the token matters more than it looks
 
