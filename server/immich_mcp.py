@@ -7,7 +7,7 @@ resized and JPEG-encoded, never as links.
 
 Capability is set by MCP_MODE on this server rather than by the Immich API key: the
 key is local and never leaves the machine, while this endpoint is the exposed one.
-MCP_MODE=read registers only read tools; MCP_MODE=full adds upload, album and tag tools.
+MCP_MODE=read registers only read tools; MCP_MODE=full adds upload, album, tag and catalog tools.
 Neither mode registers anything that deletes.
 
 MCP_CALLER_TOKENS gives other callers a key each, on a second listener of their own
@@ -41,7 +41,7 @@ from typing import Annotated, Any, Dict, List, Optional
 from urllib.parse import quote
 
 import httpx
-from PIL import Image as PILImage
+from PIL import Image as PILImage, ImageDraw, ImageFont
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.tools import Tool
 from mcp.server.transport_security import TransportSecuritySettings
@@ -50,6 +50,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
+
+import catalog
 
 # --------------------------------------------------------------------------- config
 
@@ -65,7 +67,8 @@ HTTP_TIMEOUT = 30.0
 # The key is local and never leaves the machine; this endpoint is the exposed one,
 # so this is where "what may it do" belongs.
 #   read  - list/inspect/fetch only. Write tools are never registered.
-#   full  - adds upload, album creation, adding assets to albums, and tagging.
+#   full  - adds upload, album creation, adding assets to albums, tagging, and
+#           writing to the catalog.
 # Nothing in either mode can delete. That is deliberate and not configurable.
 MCP_MODE = os.environ.get("MCP_MODE", "read").strip().lower()
 if MCP_MODE not in ("read", "full"):
@@ -3133,6 +3136,423 @@ async def music_compose(
         return say(_error(exc))
 
 
+# --------------------------------------------------------------------------- catalog
+# What a model saw when it looked, kept (catalog.py) so the next question costs a
+# lookup and not another look: CLIP ranks everything and rejects nothing, and says
+# neither which of ten shots is the good one nor where in a clip the moment is.
+
+CATALOG_DB = os.environ.get("CATALOG_DB", "").strip() or "/models/catalog.sqlite"
+CATALOG = catalog.Catalog(CATALOG_DB)
+SHEET_MAX = 24
+SHEET_LONG_EDGE = 1536
+_DAY = r"^\d{4}-\d{2}-\d{2}$"
+
+
+def _compact(answer: Any) -> str:
+    return json.dumps(answer, ensure_ascii=False, separators=(",", ":"))
+
+
+def _seconds(value: Any) -> Optional[float]:
+    """Immich's duration - milliseconds, or 0:00:07.750 - in seconds."""
+    if isinstance(value, (int, float)):
+        return round(value / 1000, 1) or None
+    try:
+        h, m, s = str(value).split(":")
+        return round(int(h) * 3600 + int(m) * 60 + float(s), 1) or None
+    except ValueError:
+        return None
+
+
+def _shape(width: Any, height: Any, turned: bool) -> Optional[str]:
+    if not width or not height:
+        return None
+    if turned:
+        width, height = height, width
+    return "square" if width == height else "landscape" if width > height else "portrait"
+
+
+def _file_facts(asset: Dict[str, Any]) -> Dict[str, Any]:
+    """What the catalog keeps of the file itself, from what Immich says of it."""
+    exif = asset.get("exifInfo") or {}
+    taken = asset.get("fileCreatedAt")
+    is_video = asset.get("type") == "VIDEO"
+    return {
+        "asset_id": asset.get("id"),
+        "filename": asset.get("originalFileName"),
+        "stamp": catalog.stamp(taken),
+        "size": exif.get("fileSizeInByte"),
+        "type": "video" if is_video else "image",
+        "taken": _local_iso(taken, asset.get("localDateTime")) or taken,
+        "seconds": _seconds(asset.get("duration")) if is_video else None,
+        # Of a photo. A video's rotation is only in the file: immich_catalog_write probes it.
+        "shape": None if is_video else _shape(
+            exif.get("exifImageWidth"), exif.get("exifImageHeight"),
+            str(exif.get("orientation")) in ("5", "6", "7", "8")),
+    }
+
+
+class CatalogMoment(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    start: float = Field(..., ge=0, description="Seconds into the video.")
+    end: float = Field(..., ge=0, description="Seconds into the video.")
+    what: str = Field(..., min_length=1, description="What happens, in a few words.")
+    quality: Optional[int] = Field(default=None, ge=1, le=5)
+
+
+class CatalogEntry(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    asset_id: str = Field(..., min_length=1)
+    caption: str = Field(default="", min_length=1, description="What is seen, one short sentence in English.")
+    quality: Optional[int] = Field(default=None, ge=1, le=5, description=(
+        "How much it deserves to be shown: 1 unusable, 3 ordinary, 4 good, 5 among the best."))
+    place: Optional[str] = Field(default=None, description="The city, park or highlight.")
+    spot: Optional[str] = Field(default=None, description="The exact spot in it, when known.")
+    activity: Optional[str] = Field(default=None, description="What was being done: 'trek'.")
+    kinds: List[str] = Field(default=[], description=(
+        "What it is a picture of, one word each: landscape, glacier, food, people, animal, hotel."))
+    people: List[str] = Field(default=[], description=(
+        "Who is in it. Leave out to keep the ones Immich recognises."))
+    moments: List[CatalogMoment] = Field(default=[], description=(
+        "A video's stretches worth using, by what the frames showed."))
+    similar_to: Optional[str] = Field(default=None, description=(
+        "The asset id of the best of the near-identical shots this one belongs to; null when "
+        "it stands alone."))
+    day: Optional[str] = Field(default=None, pattern=_DAY, description=(
+        "The local day it belongs to, when not the one the file says."))
+
+
+async def _living(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The row with an asset id that answers now, or None when the file is gone.
+
+    An uploaded copy that was removed after its original was mounted leaves the
+    row pointing at nothing; the mounted file has the same name and capture time.
+    """
+    try:
+        asset = await _get_json(f"/api/assets/{row['asset_id']}")
+        if not asset.get("isTrashed"):
+            return row
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code not in (400, 404):
+            raise
+    named = await _search_all({"originalFileName": row["filename"], "withExif": True})
+    for asset in named:
+        facts = _file_facts(asset)
+        if (facts["asset_id"] != row["asset_id"] and not asset.get("isTrashed")
+                and catalog.same_file(row, facts["filename"], facts["stamp"], facts["size"])
+                and CATALOG.move(row["id"], facts["asset_id"])):
+            return {**row, "asset_id": facts["asset_id"]}
+    return None
+
+
+async def _hearts(rows: List[Dict[str, Any]]) -> set:
+    """The ids of the rows whose file is a favourite in Immich, on this copy or another."""
+    stamps = [r["stamp"] for r in rows if r["stamp"]]
+    if not stamps:
+        return set()
+    end = _parse_ts(max(stamps)) + timedelta(seconds=1)
+    found = await _search_all({"isFavorite": True, "takenAfter": min(stamps),
+                               "takenBefore": end.isoformat().replace("+00:00", "Z")})
+    ids = {a.get("id") for a in found}
+    files = {((a.get("originalFileName") or "").casefold(), catalog.stamp(a.get("fileCreatedAt")))
+             for a in found}
+    return {r["id"] for r in rows if r["asset_id"] in ids
+            or ((r["filename"] or "").casefold(), r["stamp"]) in files}
+
+
+def _entry(row: Dict[str, Any], favorite: bool, others: int) -> Dict[str, Any]:
+    """One found item, without the fields that say nothing."""
+    said = {
+        "asset_id": row["asset_id"],
+        "when": (row["taken"] or "")[:16].replace("T", " "),
+        "type": row["type"], "seconds": row["seconds"], "shape": row["shape"],
+        "place": row["place"], "spot": row["spot"], "activity": row["activity"],
+        "quality": row["quality"], "loved": bool(row["loved"]), "favorite": favorite,
+        "kinds": row["kinds"], "people": row["people"], "caption": row["caption"],
+        "moments": row["moments"], "similar": others,
+    }
+    return {k: v for k, v in said.items() if v}
+
+
+def _overview(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    days = sorted(r["day"] for r in rows if r["day"])
+    return {"items": len(rows), "videos": sum(r["type"] == "video" for r in rows),
+            "loved": sum(bool(r["loved"]) for r in rows),
+            "days": [days[0], days[-1]] if days else [],
+            **{plural: catalog.tally(rows, name) for plural, name in (
+                ("places", "place"), ("spots", "spot"), ("activities", "activity"),
+                ("kinds", "kinds"), ("people", "people"))}}
+
+
+@mcp.tool(
+    name="immich_catalog_find",
+    annotations={
+        "title": "Find the best photos and video moments",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def immich_catalog_find(
+    place: Annotated[Optional[str], Field(
+        description="A place or a spot in it, as the overview spells it.")] = None,
+    activity: Annotated[Optional[str], Field(
+        description="An activity as the overview spells it, e.g. 'trek'.")] = None,
+    kinds: Annotated[Optional[List[str]], Field(
+        description="Only items with ALL of these kinds, e.g. ['food'].")] = None,
+    people: Annotated[Optional[List[str]], Field(
+        description="Only items with ALL of these people in them.")] = None,
+    text: Annotated[Optional[str], Field(
+        description="A few words of what is seen, in English: 'ice falling'. At least half of "
+                    "them must be in the item's words; more of them ranks higher.")] = None,
+    day_from: Annotated[Optional[str], Field(
+        description="First local day, 2026-01-31.", pattern=_DAY)] = None,
+    day_to: Annotated[Optional[str], Field(
+        description="Last local day, itself included.", pattern=_DAY)] = None,
+    type: Annotated[Optional[AssetKind], Field(  # noqa: A002 - as immich_search has it
+        description="'image' or 'video'.")] = None,
+    shape: Annotated[Optional[str], Field(
+        description="'portrait', 'landscape' or 'square'.",
+        pattern="^(portrait|landscape|square)$")] = None,
+    min_quality: Annotated[Optional[int], Field(
+        description="1-5; 4 is good, 5 is among the best.", ge=1, le=5)] = None,
+    loved: Annotated[Optional[bool], Field(
+        description="true: only what its owner picked, or marked a favourite in Immich.")] = None,
+    include_similar: Annotated[bool, Field(
+        description="Also the near-identical shots a better one stands for.")] = False,
+    order: Annotated[str, Field(
+        description="'best' first, or by 'time' - still the best `limit` of them.",
+        pattern="^(best|time)$")] = "best",
+    limit: Annotated[int, Field(description="Max items (1-100).", ge=1, le=100)] = 20,
+) -> str:
+    """The photos and videos to use, from the catalog of what is in each of them.
+
+    Try this before immich_search: every item in the catalog was looked at, so the
+    answer names the good ones, one of each run of near-identical shots, and for a
+    video the seconds worth cutting. immich_search covers what is not catalogued.
+
+    Called with no arguments it answers with the overview: every place, spot,
+    activity, kind and person there is, with counts. Read it once, then filter by
+    those exact words rather than by `text`.
+
+    Returns:
+        str: JSON. The overview, or
+        {
+          "matched": int,            (how many there are; `limit` of them are here)
+          "all": {...},              (what every item below has in common)
+          "items": [{"asset_id", "when": local time, "type", "seconds": length of a video,
+                     "shape", "place", "spot", "activity", "quality": 1-5, "loved", "favorite",
+                     "kinds", "people", "caption",
+                     "moments": [{"start", "end": seconds, "what", "quality"?}],
+                     "similar": how many near-identical shots it stands for}]
+        }
+        A field that says nothing is left out. asset_id feeds immich_get_image,
+        immich_get_video_clip, immich_contact_sheet and immich_add_to_album.
+    """
+    try:
+        everything = CATALOG.rows()
+        asked = catalog.words(text or "")
+        if not (place or activity or kinds or people or asked or day_from or day_to or type
+                or shape or min_quality or loved):
+            return _compact(_overview(everything))
+        others: Dict[int, int] = {}
+        for row in everything:
+            if row["similar_to"]:
+                others[row["similar_to"]] = others.get(row["similar_to"], 0) + 1
+
+        def has(values: List[str], wanted: Optional[List[str]]) -> bool:
+            return all(any(catalog.same(v, w) for v in values) for w in wanted or [])
+
+        rows = [r for r in everything
+                if (include_similar or not r["similar_to"])
+                and (not place or catalog.same(r["place"], place) or catalog.same(r["spot"], place))
+                and (not activity or catalog.same(r["activity"], activity))
+                and has(r["kinds"], kinds) and has(r["people"], people)
+                and (not day_from or (r["day"] or "") >= day_from)
+                and (not day_to or (r["day"] or "9") <= day_to)
+                and (type is None or r["type"] == type.value)
+                and (not shape or r["shape"] == shape)
+                and (not min_quality or (r["quality"] or 0) >= min_quality)
+                and catalog.hits(r, asked) * 2 >= len(asked)]
+        hearts = await _hearts(rows)
+        if loved:
+            rows = [r for r in rows if r["loved"] or r["id"] in hearts]
+        rows.sort(key=lambda r: (-catalog.hits(r, asked), -r["loved"], r["id"] not in hearts,
+                                 -(r["quality"] or 0), r["stamp"] or ""))
+        kept: List[Dict[str, Any]] = []
+        gone = 0
+        while len(kept) < limit and len(kept) + gone < len(rows):
+            at = len(kept) + gone
+            alive = await asyncio.gather(*(_living(r) for r in rows[at:at + min(limit - len(kept), 10)]))
+            kept.extend(r for r in alive if r)
+            gone += sum(r is None for r in alive)
+        if order == "time":
+            kept.sort(key=lambda r: r["stamp"] or "")
+        items = [_entry(r, r["id"] in hearts, 0 if include_similar else others.get(r["id"], 0))
+                 for r in kept]
+        answer: Dict[str, Any] = {"matched": len(rows) - gone}
+        if items:
+            alike = catalog.shared(items, ("type", "shape", "place", "spot", "activity"))
+            if alike:
+                answer["all"] = alike
+            answer["items"] = items
+        else:
+            answer["note"] = "Nothing in the catalog fits all of that. What it holds:"
+            answer["overview"] = _overview(everything)
+        return _compact(answer)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+async def _sheet(assets: List[Dict[str, Any]]) -> ImageContent:
+    """The assets as one numbered picture, in reading order."""
+    columns = next(c for c in (1, 2, 3, 4, 6) if c * (c if c < 6 else 4) >= len(assets) or c == 6)
+    cell = min(SHEET_LONG_EDGE // columns, 768)
+    gate = asyncio.Semaphore(8)
+
+    async def picture(asset: Dict[str, Any]) -> Optional[PILImage.Image]:
+        async with gate:
+            try:
+                resp = await _request("GET", f"/api/assets/{asset['id']}/thumbnail",
+                                      params={"size": "preview"})
+            except httpx.HTTPStatusError:
+                return None  # no rendition yet: its number stays, on an empty cell
+        img = PILImage.open(io.BytesIO(resp.content)).convert("RGB")
+        img.thumbnail((cell - 4, cell - 4), PILImage.LANCZOS)
+        return img
+
+    pictures = await asyncio.gather(*(picture(a) for a in assets))
+    sheet = PILImage.new("RGB", (cell * columns, cell * math.ceil(len(assets) / columns)), "black")
+    draw = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default(size=24)
+    for n, (asset, img) in enumerate(zip(assets, pictures)):
+        x, y = cell * (n % columns), cell * (n // columns)
+        if img is not None:
+            sheet.paste(img, (x + (cell - img.width) // 2, y + (cell - img.height) // 2))
+        label = str(n + 1)
+        if asset.get("type") == "VIDEO":
+            label += " video"
+        box = draw.textbbox((x + 8, y + 6), label, font=font)
+        draw.rectangle((box[0] - 6, box[1] - 4, box[2] + 6, box[3] + 4), fill="black")
+        draw.text((x + 8, y + 6), label, font=font, fill="yellow")
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=85, optimize=True)
+    return ImageContent(type="image", data=base64.b64encode(buf.getvalue()).decode("ascii"),
+                        mimeType="image/jpeg")
+
+
+@mcp.tool(
+    name="immich_contact_sheet",
+    annotations={
+        "title": "See up to 24 photos in one image",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def immich_contact_sheet(
+    asset_ids: Annotated[List[str], Field(
+        description="Up to 24 asset ids, in the order to number them.",
+        min_length=1, max_length=SHEET_MAX)],
+) -> list:
+    """Look at many photos at once: one image with a number on each.
+
+    Costs about what one full photo does. Fewer ids make bigger pictures: 24 are
+    enough to say what each shows, 4 to choose between near-identical shots. A video
+    shows its poster frame; immich_get_video_frames looks inside it.
+
+    Returns:
+        list: [ImageContent], numbered from 1 in the order of asset_ids, or a
+        single TextContent saying what went wrong.
+    """
+    try:
+        return [await _sheet(list(await asyncio.gather(*(_asset(i) for i in asset_ids))))]
+    except Exception as exc:  # noqa: BLE001
+        return [TextContent(type="text", text=_error(exc))]
+
+
+@mcp.tool(
+    name="immich_catalog_todo",
+    annotations={
+        "title": "What the catalog does not hold yet",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def immich_catalog_todo(
+    taken_after: Annotated[Optional[str], Field(
+        description="ISO date or datetime, with an offset for local time.")] = None,
+    taken_before: Annotated[Optional[str], Field(
+        description="ISO date or datetime; a bare date includes that whole day.")] = None,
+    album_id: Annotated[Optional[str], Field(
+        description="Only assets in this album.")] = None,
+    type: Annotated[Optional[AssetKind], Field(  # noqa: A002
+        description="'image' or 'video'.")] = None,
+    limit: Annotated[int, Field(
+        description="How many to show (1-24).", ge=1, le=SHEET_MAX)] = SHEET_MAX,
+) -> list:
+    """The next items nobody has looked at, oldest first, with one picture of them all.
+
+    Give at least a date or an album. Look, write what you see with
+    immich_catalog_write, and call again until `left` is 0. A file Immich lists
+    twice - uploaded, and in a mounted folder - is asked about once.
+
+    Returns:
+        list: a TextContent with JSON {"left": int, "items": [{"n": int, "asset_id",
+        "when": local time, "seconds": length of a video, "city"}]}, then an
+        ImageContent with the same numbers on it. Look into a video with
+        immich_get_video_frames before writing its moments.
+    """
+    try:
+        body: Dict[str, Any] = {"withExif": True, "order": "asc"}
+        after = _search_time(taken_after, "taken_after", end_of_day=False)
+        before = _search_time(taken_before, "taken_before", end_of_day=True)
+        if not (after or before or (album_id or "").strip()):
+            raise SearchRefused("Give taken_after, taken_before or album_id: this asks what is "
+                                "missing in a stretch of the library, not in all of it.")
+        if after:
+            body["takenAfter"] = after
+        if before:
+            body["takenBefore"] = before
+        if album_id and album_id.strip():
+            _check_album_id(album_id.strip())
+            body["albumIds"] = [album_id.strip()]
+        if type is not None:
+            body["type"] = "VIDEO" if type == AssetKind.VIDEO else "IMAGE"
+        found = sorted(await _search_all(body), key=lambda a: a.get("fileCreatedAt") or "")
+        # Rows and then assets, by name: the ones already seen that may be the same file.
+        seen: Dict[str, List[Dict[str, Any]]] = {}
+        ids = set()
+        for row in CATALOG.rows():
+            ids.add(row["asset_id"])
+            seen.setdefault((row["filename"] or "").casefold(), []).append(row)
+        left = []
+        for asset in found:
+            facts = _file_facts(asset)
+            alike = seen.setdefault((facts["filename"] or "").casefold(), [])
+            if facts["asset_id"] in ids or any(
+                    catalog.same_file(r, facts["filename"], facts["stamp"], facts["size"])
+                    for r in alike):
+                continue
+            alike.append(facts)
+            left.append((asset, facts))
+        page = left[:limit]
+        items = [{k: v for k, v in (
+            ("n", n), ("asset_id", facts["asset_id"]),
+            ("when", (facts["taken"] or "")[:16].replace("T", " ")), ("seconds", facts["seconds"]),
+            ("city", (asset.get("exifInfo") or {}).get("city"))) if v}
+            for n, (asset, facts) in enumerate(page, 1)]
+        said = [TextContent(type="text", text=_compact({"left": len(left), "items": items}))]
+        return said + ([await _sheet([asset for asset, _ in page])] if page else [])
+    except Exception as exc:  # noqa: BLE001
+        return [TextContent(type="text", text=_error(exc))]
+
+
 # --------------------------------------------------------------------------- writes
 # On the main port, registered only when MCP_MODE=full. In read mode these tools do not
 # exist there at all - they are absent from tools/list, so there is nothing for a client
@@ -3153,8 +3573,8 @@ async def music_compose(
 # to undo, not a photograph. Emptying the trash is done in Immich's own UI, by a human.
 
 # What a caller token (MCP_CALLER_TOKENS) reaches on the private listener, whatever
-# MCP_MODE says: every read tool registered above, held to the caller's caps, and three
-# tools that only add. A tool registered on `mcp` below this line is not a caller's.
+# MCP_MODE says: every read tool registered above, held to the caller's caps, three tools
+# that only add, and the owner's pick in the catalog. A tool registered on `mcp` below this line is not a caller's.
 
 # The argument that sets the size, per tool, and the most a caller may ask of it.
 CALLER_CAPS = {"immich_get_image": ("max_dimension", CALLER_LONG_EDGE),
@@ -3276,9 +3696,39 @@ async def immich_tag_assets(
         return _error(exc)
 
 
+@caller_mcp.tool(
+    name="immich_catalog_pick",
+    annotations={"title": "Mark the photos their owner loves", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+)
+async def immich_catalog_pick(
+    asset_ids: Annotated[List[str], Field(
+        description="The items they chose.", min_length=1, max_length=200)],
+    loved: Annotated[bool, Field(description="false takes the mark off again.")] = True,
+) -> str:
+    """Keep which photos and videos their owner chose, in the catalog only.
+
+    For what the person picked themselves, never for a guess at their taste:
+    immich_catalog_find puts these before everything else. Nothing changes in Immich.
+
+    Returns:
+        str: JSON {"marked": int, "not_in_catalog": [asset_id]} or an error string.
+    """
+    try:
+        for asset in asset_ids:
+            _check_asset_id(asset)
+        rows = {asset: CATALOG.find(asset) for asset in dict.fromkeys(asset_ids)}
+        chosen = [row["id"] for row in rows.values() if row]
+        CATALOG.love(chosen, loved)
+        return _compact({"marked": len(chosen),
+                         "not_in_catalog": [asset for asset, row in rows.items() if not row]})
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
 if MCP_MODE == "full":
 
-    # The main port has the same three.
+    # The main port has the same four.
     _notes = {t.name: t.annotations for t in caller_mcp._tool_manager.list_tools()}
     mcp.tool(name="immich_create_album",
              annotations=_notes["immich_create_album"])(immich_create_album)
@@ -3286,6 +3736,108 @@ if MCP_MODE == "full":
              annotations=_notes["immich_add_to_album"])(immich_add_to_album)
     mcp.tool(name="immich_tag_assets",
              annotations=_notes["immich_tag_assets"])(immich_tag_assets)
+    mcp.tool(name="immich_catalog_pick",
+             annotations=_notes["immich_catalog_pick"])(immich_catalog_pick)
+
+    @mcp.tool(
+        name="immich_catalog_write",
+        annotations={"title": "Write what is in photos and videos into the catalog",
+                     "readOnlyHint": False, "destructiveHint": False,
+                     "idempotentHint": True, "openWorldHint": True},
+    )
+    async def immich_catalog_write(
+        entries: Annotated[List[CatalogEntry], Field(
+            description="One per item that was looked at.", min_length=1, max_length=100)],
+    ) -> str:
+        """Record what was seen in photos and videos, for immich_catalog_find.
+
+        Write only what you looked at. A new item needs a caption and a quality; on
+        one already there, only the fields given change. The file's own facts - time,
+        length, shape, and the people Immich recognises - are read from Immich.
+        Nothing is written to Immich or to the photograph.
+
+        Reuse the words the overview of immich_catalog_find lists: new_words in the
+        answer names the ones that were not there before, so a second spelling of a
+        place shows up at once.
+
+        Returns:
+            str: JSON {"added": int, "updated": int,
+                       "refused": [{"asset_id", "why"}],
+                       "new_words": {"place"|"spot"|"activity"|"kinds": [str]}}
+        """
+        try:
+            before = CATALOG.rows()
+            gate = asyncio.Semaphore(8)
+
+            async def facts_of(entry: CatalogEntry) -> Any:
+                async with gate:
+                    try:
+                        asset = await _asset(entry.asset_id)
+                        facts = _file_facts(asset)
+                        if facts["type"] == "video":
+                            # Immich gives the size as filmed and no rotation: a phone's
+                            # portrait clip would read as landscape.
+                            probe = await _probe_video(entry.asset_id)
+                            facts["seconds"] = facts["seconds"] or probe["duration_seconds"]
+                            facts["shape"] = _shape(probe["width"], probe["height"],
+                                                    probe["rotation"] % 180 != 0)
+                        people = [p["name"] for p in asset.get("people") or [] if p.get("name")]
+                        return facts, people
+                    except ImmichDown:
+                        raise
+                    except FFmpegMissing:
+                        return "ffmpeg is not installed in this container; rebuild the image."
+                    except Exception as exc:  # noqa: BLE001 - one bad id must not lose the rest
+                        return _error(exc)
+
+            looked = await asyncio.gather(*(facts_of(e) for e in entries))
+            added = updated = 0
+            refused: List[Dict[str, str]] = []
+            written: List[tuple] = []
+            for entry, found in zip(entries, looked):
+                why = found if isinstance(found, str) else None
+                if why is None:
+                    facts, people = found
+                    row = CATALOG.find(entry.asset_id, facts["filename"], facts["stamp"], facts["size"])
+                    seen = entry.model_dump(exclude_unset=True, exclude={"asset_id", "similar_to"})
+                    if row is None:
+                        seen = {"day": (facts["taken"] or "")[:10] or None, "people": people, **seen}
+                        if not seen.get("caption") or not seen.get("quality"):
+                            why = "a new item needs a caption and a quality"
+                    moments = [{k: v for k, v in m.items() if v is not None}
+                               for m in seen.get("moments") or []]
+                    if moments:
+                        seen["moments"] = moments
+                        length = facts["seconds"]
+                        if facts["type"] != "video":
+                            why = "moments are for a video"
+                        elif any(m["end"] <= m["start"] or (length and m["end"] > length + 0.5)
+                                 for m in moments):
+                            why = f"a moment ends before it starts or after the video's {length} seconds"
+                if why:
+                    refused.append({"asset_id": entry.asset_id, "why": why})
+                    continue
+                row_id = CATALOG.put(facts, seen, row and row["id"])
+                added, updated = added + (row is None), updated + (row is not None)
+                written.append((entry, row_id))
+            # After every row is in, so a shot can name a better one from the same call.
+            for entry, row_id in written:
+                if "similar_to" not in entry.model_fields_set:
+                    continue
+                best = CATALOG.find(entry.similar_to) if entry.similar_to else None
+                if entry.similar_to and (best is None or best["id"] == row_id):
+                    refused.append({"asset_id": entry.asset_id,
+                                    "why": "written, but similar_to is not another item in the catalog"})
+                    continue
+                CATALOG.group(row_id, best and best["id"])
+            after = CATALOG.rows()
+            fresh = {name: [w for w in catalog.tally(after, name)
+                            if w not in catalog.tally(before, name)]
+                     for name in ("place", "spot", "activity", "kinds")}
+            return _compact({"added": added, "updated": updated, "refused": refused,
+                             "new_words": {k: v for k, v in fresh.items() if v}})
+        except Exception as exc:  # noqa: BLE001
+            return _error(exc)
 
     async def _find_album_by_name(name: str) -> Optional[Dict[str, Any]]:
         """Case-insensitive exact match, so 'hoya' finds the album called 'Hoya'."""
