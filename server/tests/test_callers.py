@@ -27,7 +27,7 @@ from test_clip import ASSET, _call, _ffmpeg, _probe
 
 CALLERS = "agent=agent-secret,other=other-secret"
 ADDED = {"immich_create_album", "immich_add_to_album", "immich_tag_assets",
-         "immich_catalog_pick"}
+         "immich_picker_page", "immich_catalog_pick"}
 REFUSED = {"immich_upload_image", "immich_trash_assets", "immich_restore_assets",
            "immich_update_album", "immich_delete_album", "immich_remove_from_album",
            "immich_sync_google_album", "immich_sync_status", "immich_catalog_write"}
@@ -137,7 +137,7 @@ def test_no_token_reaches_a_log_line(load_server):
 # ------------------------------------------------------------ what they may call
 
 @pytest.mark.parametrize("mode", ["read", "full"])
-def test_a_caller_is_offered_the_read_tools_and_the_four_that_add(load_server, mode):
+def test_a_caller_is_offered_the_read_tools_and_the_five_that_add(load_server, mode):
     module = load_server(mode, callers=CALLERS)
     with TestClient(module.private_app) as client:
         tools = _rpc(client, "agent-secret").json()["result"]["tools"]

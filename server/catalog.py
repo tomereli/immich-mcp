@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS items (
   caption TEXT, quality INTEGER, moments TEXT,
   similar_to INTEGER, loved INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS pages (code TEXT PRIMARY KEY, assets TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS items_day ON items(day);
 CREATE INDEX IF NOT EXISTS items_filename ON items(filename);
 """
@@ -163,6 +165,21 @@ class Catalog:
         with self._open() as db, db:
             db.executemany("UPDATE items SET loved = ? WHERE id = ?",
                            [(int(loved), i) for i in row_ids])
+
+    def keep_page(self, assets: List[str]) -> str:
+        """Remember which asset each number on a page stands for; the page's code."""
+        with self._open() as db, db:
+            while True:
+                code = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz") for _ in range(4))
+                if db.execute("INSERT OR IGNORE INTO pages VALUES (?, ?)",
+                              (code, json.dumps(assets))).rowcount:
+                    return code
+
+    def page(self, code: str) -> Optional[List[str]]:
+        with self._open() as db:
+            raw = db.execute("SELECT assets FROM pages WHERE code = ?",
+                             (code.strip().lower(),)).fetchone()
+        return json.loads(raw[0]) if raw else None
 
 
 def tally(rows: List[Dict[str, Any]], name: str) -> Dict[str, int]:
