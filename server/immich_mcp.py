@@ -50,6 +50,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
@@ -103,6 +104,12 @@ if any(folders.overlap(root, cloud) for root in FOLDERS.roots for cloud in ICLOU
     raise SystemExit("FILE_ROOTS and ICLOUD_DIR overlap, so his own photos could be deleted.")
 EVERY_FOLDER = folders.Folders(ICLOUD.roots + FOLDERS.roots)
 UPLOAD_LEDGER = ledger.Ledger(os.environ.get("UPLOAD_LEDGER", "").strip() or "/models/uploads.sqlite")
+
+# Where a file is sent to with a ticket (immich_upload_ticket): the address that leads from
+# outside to this server's /upload, per listener. ops/autodeploy.py reads both off
+# Tailscale. Empty: that listener gives no tickets.
+UPLOAD_URL = os.environ.get("UPLOAD_URL", "").strip().rstrip("/")
+UPLOAD_PRIVATE_URL = os.environ.get("UPLOAD_PRIVATE_URL", "").strip().rstrip("/")
 
 # Where a person opens Immich, for the links that are handed out. Empty: the external
 # domain set in Immich, else my.immich.app, Immich's own redirect to a person's server.
@@ -3918,6 +3925,33 @@ async def _store_file(real: str, name: str, sha1: str, taken_at: Optional[str]) 
     return {"asset_id": made.get("id"), "status": made.get("status")}
 
 
+def _check_name(filename: str) -> None:
+    if re.search(r"[\\/\x00-\x1f]", filename):
+        raise folders.Refused("filename is a name, not a path.")
+    folders.check_ending(filename)
+
+
+def _check_destination(destination: UploadTo, album_name: Optional[str]) -> None:
+    if album_name is not None and not album_name.strip():
+        raise folders.Refused("album_name is empty.")
+    if album_name and destination == UploadTo.ICLOUD:
+        raise folders.Refused("An album is only possible in Immich. Leave out album_name, or "
+                              "use destination both.")
+    if destination != UploadTo.IMMICH and not (
+            ICLOUD.roots and os.path.isdir(ICLOUD.roots[0].inside)):
+        raise folders.Refused("This server has no iCloud Photos folder: ICLOUD_DIR is not set, "
+                              "or is not a folder. Nothing was uploaded.")
+
+
+def _taken(taken_at: Optional[str]) -> Optional[str]:
+    if not (taken_at and taken_at.strip()):
+        return None
+    at = _parse_ts(taken_at.strip())
+    if at is None:
+        raise folders.Refused(f"taken_at {taken_at!r} is not an ISO 8601 time.")
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat()
+
+
 def _copy_to_icloud(real: str, name: str, sha1: str) -> Dict[str, Any]:
     """Copy one file into the iCloud folder, unless the same bytes are there by that name."""
     target = ICLOUD.target(folders.beside(ICLOUD.roots[0], name))
@@ -3981,6 +4015,7 @@ async def immich_upload_file(
     The server reads the file itself, so nothing passes through the conversation and a
     large video is fine. Give exactly one of path, paths or folder. Only files in the
     folders this server is set up with, and only mp4, mov, m4v, jpg, jpeg, png and heic.
+    A file that is on another machine goes through immich_upload_ticket.
     The file on disk is left as it is. A file that is already there comes back as
     "duplicate"; in Immich it is put in the album too. Every upload is written down with
     its project, its kind and who made it.
@@ -4005,20 +4040,8 @@ async def immich_upload_file(
         if glob and not folder:
             raise folders.Refused("glob goes with folder.")
         to_immich, to_icloud = destination != UploadTo.ICLOUD, destination != UploadTo.IMMICH
-        if album_name is not None and not album_name.strip():
-            raise folders.Refused("album_name is empty.")
-        if album_name and not to_immich:
-            raise folders.Refused("An album is only possible in Immich. Leave out album_name, or "
-                                  "use destination both.")
-        if to_icloud and not (ICLOUD.roots and os.path.isdir(ICLOUD.roots[0].inside)):
-            raise folders.Refused("This server has no iCloud Photos folder: ICLOUD_DIR is not set, "
-                                  "or is not a folder. Nothing was uploaded.")
-        when = None
-        if taken_at and taken_at.strip():
-            at = _parse_ts(taken_at.strip())
-            if at is None:
-                raise folders.Refused(f"taken_at {taken_at!r} is not an ISO 8601 time.")
-            when = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat()
+        _check_destination(destination, album_name)
+        when = _taken(taken_at)
         named = ([path] if path else list(dict.fromkeys(paths)) if paths
                  else FOLDERS.listing(folder, glob))
         if not named:
@@ -4029,9 +4052,7 @@ async def immich_upload_file(
         if filename is not None:
             if len(named) > 1:
                 raise folders.Refused("filename is for a single file.")
-            if re.search(r"[\\/\x00-\x1f]", filename):
-                raise folders.Refused("filename is a name, not a path.")
-            folders.check_ending(filename)
+            _check_name(filename)
 
         results: List[Dict[str, Any]] = []
         ready = []
@@ -4097,6 +4118,163 @@ async def immich_upload_file(
         return json.dumps(answer, ensure_ascii=False, indent=1)
     except Exception as exc:  # noqa: BLE001
         return _error(exc)
+
+
+# A file that is not on this machine. MCP has no way for a client to send one: a tool's
+# arguments pass through the model. So a tool gives a ticket, and the file comes over plain
+# HTTP to /upload/<ticket>, streamed to the disk under a temporary name.
+
+TICKET_SECONDS = 15 * 60
+UPLOAD_MAX_BYTES = 2 * 1024 ** 3
+UPLOAD_IDLE_SECONDS = 120.0
+UPLOADS = "Uploads"  # the folder for them, in the first of FILE_ROOTS
+_PART = re.compile(r"upload-[0-9a-f]{32}\.part")
+# A tunnel's mount leads to /mcp, so what is under the mount arrives under /mcp.
+_UPLOAD_PATH = re.compile(r"(?:/mcp)?/upload/([A-Za-z0-9_-]{22,128})")
+
+
+def _uploads_target(filename: str) -> folders.Found:
+    if not FOLDERS.roots:
+        raise folders.Refused("This server has no folder to put a file in: FILE_ROOTS is not set.")
+    root = FOLDERS.roots[0]
+    return FOLDERS.target(folders.beside(root._replace(host=folders.beside(root, UPLOADS)), filename))
+
+
+@caller_mcp.tool(
+    name="immich_upload_ticket",
+    annotations={"title": "Send a file from another machine", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+async def immich_upload_ticket(
+    filename: Annotated[str, Field(
+        description="The file's name, e.g. Trailer.mp4: mp4, mov, m4v, jpg, jpeg, png or heic.")],
+    size: Annotated[int, Field(description="Its size in bytes. 2 GB at most.")],
+    destination: Annotated[UploadTo, Field(
+        description="immich; icloud, for the Photos app on the person's iPhone; or both.")]
+        = UploadTo.IMMICH,
+    album_name: Annotated[Optional[str], Field(
+        description="The Immich album to file it under, created if absent. Omit for none.")] = None,
+    taken_at: Annotated[Optional[str], Field(
+        description="For Immich: ISO 8601 capture time, UTC unless it has an offset. Defaults to "
+                    "now. A time inside the file wins.")] = None,
+    project: Annotated[Optional[str], Field(
+        description="What it was made for, e.g. masha-40. The same word every time.",
+        max_length=80)] = None,
+    kind: Annotated[UploadKind, Field(
+        description="draft for a version that a later one will replace, final for one to keep.")]
+        = UploadKind.FINAL,
+) -> str:
+    """Send a photo or video that is NOT on the machine that runs Immich.
+
+    This returns an address for this one file. Then send the file there yourself, from the
+    shell where it is, with the command in the answer. Its bytes never pass through the
+    conversation. The address works once, for 15 minutes; if the upload breaks, ask for a
+    new one. It is a secret: use it, and do not show or store it.
+
+    The answer to the upload itself is what immich_upload_file returns: the link in Immich,
+    and what happened in iCloud. The file is also kept on that machine, in Videos\\Uploads.
+    For a file already on that machine, use immich_upload_file.
+
+    Returns:
+        str: JSON {"upload_url": str, "expires_at": str, "command": str} or an error string.
+    """
+    try:
+        private = _for_a_caller.get()
+        base = UPLOAD_PRIVATE_URL if private else UPLOAD_URL
+        if not base:
+            raise folders.Refused(
+                "This server cannot take a file from another machine: it does not know the "
+                f"address that leads to it ({'UPLOAD_PRIVATE_URL' if private else 'UPLOAD_URL'} is "
+                "empty). The deploy sets it when Tailscale has a route to this listener.")
+        _check_name(filename)
+        if not 0 < size <= UPLOAD_MAX_BYTES:
+            raise folders.Refused(f"size is {size} bytes; it must be more than 0 and at most 2 GB.")
+        _check_destination(destination, album_name)
+        _taken(taken_at)
+        _uploads_target(filename)
+        ticket, expires = UPLOAD_LEDGER.issue(
+            filename, size, private, {"destination": destination.value, "album_name": album_name,
+                                      "taken_at": taken_at, "project": project, "kind": kind.value},
+            _caller_name.get(), TICKET_SECONDS)
+        url = f"{base}/{ticket}"
+        return json.dumps({"upload_url": url, "expires_at": expires,
+                           "command": f"curl -sS --fail-with-body -T <path of the file> '{url}'"},
+                          ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+class _UploadStopped(Exception):
+    def __init__(self, status: int, why: str):
+        super().__init__(why)
+        self.status = status
+
+
+async def _receive(request: Any, target: folders.Found, most: int) -> folders.Found:
+    """Stream a request's body to the disk; it has a media name only once it is whole."""
+    folder = os.path.dirname(target.real)
+    os.makedirs(folder, exist_ok=True)
+    for entry in os.scandir(folder):
+        # What a server that was killed in the middle of an upload left here.
+        if _PART.fullmatch(entry.name) and entry.stat().st_mtime < time.time() - 86400:
+            os.remove(entry.path)
+    part, got = os.path.join(folder, f"upload-{uuid.uuid4().hex}.part"), 0
+    chunks = request.stream().__aiter__()
+    try:
+        with open(part, "xb") as fh:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(chunks.__anext__(), UPLOAD_IDLE_SECONDS)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    raise _UploadStopped(408, "Nothing arrived for two minutes.") from None
+                got += len(chunk)
+                if got > most:
+                    raise _UploadStopped(413, "The file is larger than the ticket says.")
+                fh.write(chunk)
+        if not got:
+            raise _UploadStopped(400, "The file is empty.")
+        return folders.keep(part, target)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+
+
+def _upload_route(private: bool) -> Any:
+    async def take(request: Any) -> JSONResponse:
+        if request.headers.get("content-type", "").startswith("multipart/"):
+            return JSONResponse({"error": "Send the file as the body itself, not as a form."}, 415)
+        ticket = UPLOAD_LEDGER.take(request.path_params["ticket"], private)
+        if ticket is None:
+            return JSONResponse({"error": "No such ticket: it is unknown, used or expired. Ask "
+                                          "immich_upload_ticket for a new one."}, 404)
+        again = "Ask immich_upload_ticket for a new address to try again."
+        try:
+            said = request.headers.get("content-length", "")
+            if said.isdigit() and int(said) > ticket["size"]:
+                raise _UploadStopped(413, "The file is larger than the ticket says.")
+            _check_name(ticket["filename"])
+            kept = await _receive(request, _uploads_target(ticket["filename"]),
+                                  min(ticket["size"], UPLOAD_MAX_BYTES))
+        except _UploadStopped as exc:
+            return JSONResponse({"error": f"{exc} Nothing was kept. {again}"}, exc.status)
+        except ClientDisconnect:
+            return JSONResponse({"error": "The upload broke off."}, 400)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"error": f"{_error(exc)} Nothing was kept. {again}"}, 500)
+        _caller_name.set(ticket["caller"])
+        wants = ticket["wants"]
+        answer = await immich_upload_file(
+            path=kept.shown, filename=ticket["filename"], destination=UploadTo(wants["destination"]),
+            album_name=wants["album_name"], taken_at=wants["taken_at"], project=wants["project"],
+            kind=UploadKind(wants["kind"]))
+        try:
+            return JSONResponse(json.loads(answer))
+        except ValueError:
+            return JSONResponse({"error": answer, "kept_at": kept.shown}, 502)
+
+    return take
 
 
 def _own_file(path: str) -> folders.Found:
@@ -4323,7 +4501,7 @@ async def cleanup_media(
 
 if MCP_MODE == "full":
 
-    # The main port has the same ten.
+    # The main port has the same eleven.
     _notes = {t.name: t.annotations for t in caller_mcp._tool_manager.list_tools()}
     mcp.tool(name="immich_create_album",
              annotations=_notes["immich_create_album"])(immich_create_album)
@@ -4337,6 +4515,8 @@ if MCP_MODE == "full":
              annotations=_notes["immich_catalog_pick"])(immich_catalog_pick)
     mcp.tool(name="immich_upload_file",
              annotations=_notes["immich_upload_file"])(immich_upload_file)
+    mcp.tool(name="immich_upload_ticket",
+             annotations=_notes["immich_upload_ticket"])(immich_upload_ticket)
     mcp.tool(name="immich_move_file",
              annotations=_notes["immich_move_file"])(immich_move_file)
     mcp.tool(name="immich_delete_file",
@@ -5210,7 +5390,7 @@ if MCP_MODE == "full":
 # --------------------------------------------------------------------------- transport
 
 
-# This server has exactly two routes. Everything else is answered 404, and that
+# This server has /healthz, /mcp, and /upload/<ticket> for PUT and POST. Everything else is answered 404, and that
 # matters more than it looks.
 #
 # A client registering this server first probes for an OAuth authorization server
@@ -5221,7 +5401,7 @@ if MCP_MODE == "full":
 # sign-in service is broken, which points the blame at the wrong component
 # entirely. A 404 says plainly: no OAuth here, use the credential you were given.
 #
-# Whitelisting the two real routes, rather than blacklisting /.well-known/,
+# Whitelisting the real routes, rather than blacklisting /.well-known/,
 # survives a reverse proxy that strips a path prefix before forwarding — in which
 # case the probe arrives as /oauth-protected-resource with no /.well-known/ on it
 # and a prefix test would miss.
@@ -5255,6 +5435,10 @@ class BearerAuth(BaseHTTPMiddleware):
         if path in OPEN_PATHS:
             return await call_next(request)
 
+        # The ticket in the path is the credential here, and the route checks it.
+        if request.method in ("PUT", "POST") and _UPLOAD_PATH.fullmatch(path):
+            return await call_next(request)
+
         # Not the MCP endpoint => nothing lives here. Say so, and say it before
         # the auth check, so a discovery probe never sees a 401.
         if path.rstrip("/") != MCP_PATH:
@@ -5281,14 +5465,20 @@ async def _healthz(_request):
                          "build": BUILD_SHA, "mode": MCP_MODE})
 
 
-app = mcp.streamable_http_app()
+def _with_uploads(served: Any, private: bool) -> Any:
+    for path in ("/upload/{ticket}", MCP_PATH + "/upload/{ticket}"):
+        served.router.routes.append(Route(path, _upload_route(private), methods=["PUT", "POST"]))
+    return served
+
+
+app = _with_uploads(mcp.streamable_http_app(), private=False)
 app.router.routes.append(Route("/healthz", _healthz))
 app.add_middleware(BearerAuth, digests={MAIN_PORT: _sha256(MCP_BEARER_TOKEN)}, allow_query=ALLOW_QUERY_TOKEN)
 
-# The private listener: /mcp and nothing else, a token in the header and never in the URL.
+# The private listener: /mcp and its own tickets' uploads, a token in the header and never in the URL.
 private_app = None
 if CALLER_TOKENS:
-    private_app = caller_mcp.streamable_http_app()
+    private_app = _with_uploads(caller_mcp.streamable_http_app(), private=True)
     private_app.add_middleware(BearerAuth, digests={name: _digest(t) for name, t in CALLER_TOKENS.items()})
 
 
@@ -5302,11 +5492,12 @@ class RedactToken(logging.Filter):
     """
 
     _pat = re.compile(r"(token=)[^&\s\"']+")
+    _ticket = re.compile(r"(/upload/)[^/?\s\"']+")
     # Longest first, so a token that begins with another leaves no tail behind.
     _known = sorted([MCP_BEARER_TOKEN, *CALLER_TOKENS.values()], key=len, reverse=True)
 
     def _clean(self, text: str) -> str:
-        text = self._pat.sub(r"\1[REDACTED]", text)
+        text = self._ticket.sub(r"\1[REDACTED]", self._pat.sub(r"\1[REDACTED]", text))
         for token in self._known:
             text = text.replace(token, "[REDACTED]")
         return text

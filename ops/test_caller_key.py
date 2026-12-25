@@ -63,6 +63,8 @@ class Machine:
                         r"^MCP_CALLER_TOKENS=(.*)$", said, re.M).group(1).strip()
                     self.ports["3103/tcp"] = [{"HostIp": "127.0.0.1", "HostPort": "3103"}]
             return done(code)
+        if "tailscale" in args[0]:
+            return done(127)
         assert args[1].endswith("verify.py") and args[-1] == SHA
         code = self.verify_codes.pop(0) if self.verify_codes else 0
         return done(code, {0: "ok   healthz\n", 1: "FAIL private port: x got HTTP 401, not 200\n",
