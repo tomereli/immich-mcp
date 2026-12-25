@@ -24,6 +24,7 @@ import copy
 import difflib
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
@@ -3574,7 +3575,7 @@ async def immich_catalog_todo(
 
 # What a caller token (MCP_CALLER_TOKENS) reaches on the private listener, whatever
 # MCP_MODE says: every read tool registered above, held to the caller's caps, three tools
-# that only add, and the owner's pick in the catalog. A tool registered on `mcp` below this line is not a caller's.
+# that only add, the page to pick photos on, and the pick itself, kept in the catalog. A tool registered on `mcp` below this line is not a caller's.
 
 # The argument that sets the size, per tool, and the most a caller may ask of it.
 CALLER_CAPS = {"immich_get_image": ("max_dimension", CALLER_LONG_EDGE),
@@ -3696,14 +3697,102 @@ async def immich_tag_assets(
         return _error(exc)
 
 
+# The page's words, by language: he reads it on his phone, whoever made it.
+PICKER_WORDS = {
+    "he": {"dir": "rtl", "hint": "נגיעה בתמונה מגדילה אותה, והלב מסמן את מה שאהבת.",
+           "copy": "העתקה", "send": "שליחה לקלוד", "close": "סגירה",
+           "love": "אהבתי את", "photo": "תמונה", "count": "בחרת #", "mine": "אהבתי בדף",
+           "copied": "הועתק. נשאר להדביק בצ'אט.", "sent": "כדאי לבדוק בצ'אט.",
+           "failed": "ייתכן שזה לא נשלח. אפשר להעתיק:"},
+    "en": {"dir": "ltr", "hint": "Tap a photo to see it large; the heart marks the ones you love.",
+           "copy": "Copy", "send": "Send to Claude", "close": "Close",
+           "love": "Love", "photo": "Photo", "count": "# chosen", "mine": "I love, on page",
+           "copied": "Copied. Paste it in the chat.", "sent": "Check the chat.",
+           "failed": "This may not have been sent. Copy it:"},
+}
+PICKER_MAX = 60
+PICKER_LONG_EDGE = 900
+PICKER_MAX_BYTES = 15 * 1024 * 1024  # an artifact page may hold 16 MiB
+
+
+@caller_mcp.tool(
+    name="immich_picker_page",
+    annotations={"title": "A page to choose the photos one loves", "readOnlyHint": False,
+                 "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+async def immich_picker_page(
+    asset_ids: Annotated[List[str], Field(
+        description="What to show, in this order, e.g. from immich_catalog_find.",
+        min_length=1, max_length=PICKER_MAX)],
+    title: Annotated[str, Field(
+        description="The page's heading, in the reader's language.", min_length=1, max_length=80)],
+    language: Annotated[str, Field(
+        description="Of the page's own words.", pattern="^(he|en)$")] = "he",
+) -> list:
+    """A finished web page of these photos where a person marks the ones they love.
+
+    Save the file and show it as it is - in Claude, publish it as an artifact. It is one
+    HTML file with the pictures inside, so it needs nothing from this server. The person
+    taps hearts and sends or copies back one line with the page's code and the numbers;
+    give both to immich_catalog_pick. A video shows its poster and its length.
+
+    Returns:
+        list: [TextContent with the page's code, EmbeddedResource (text/html)] or a
+        single TextContent saying what went wrong.
+    """
+    try:
+        assets = await asyncio.gather(*(_asset(i) for i in asset_ids))
+        gate = asyncio.Semaphore(8)
+
+        async def shown(asset: Dict[str, Any]) -> Dict[str, Any]:
+            async with gate:
+                resp = await _request("GET", f"/api/assets/{asset['id']}/thumbnail",
+                                      params={"size": "preview"})
+            img = PILImage.open(io.BytesIO(resp.content)).convert("RGB")
+            img.thumbnail((PICKER_LONG_EDGE, PICKER_LONG_EDGE), PILImage.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=78, optimize=True)
+            facts = _file_facts(asset)
+            at = (facts["taken"] or "")[:16]
+            return {"src": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"),
+                    "label": f"{at[8:10]}.{at[5:7]}, {at[11:]}" if at else "",
+                    **({"video": _mmss(facts["seconds"] or 0).split(".")[0]} if facts["type"] == "video" else {})}
+
+        items = await asyncio.gather(*(shown(a) for a in assets))
+        code = CATALOG.keep_page([a["id"] for a in assets])
+        say = PICKER_WORDS[language]
+        # < is escaped, so nothing in the data can end the script element it sits in.
+        data = json.dumps({"code": code, "say": say, "items": items},
+                          ensure_ascii=False).replace("<", "\\u003c")
+        fill = {"lang": language, "title": html.escape(title), "data": data,
+                **{k: html.escape(say[k]) for k in ("dir", "hint", "copy", "send", "close")}}
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "picker.html"),
+                  encoding="utf-8") as fh:
+            page = re.sub(r"\{\{(\w+)\}\}", lambda m: fill[m.group(1)], fh.read()).encode("utf-8")
+        if len(page) > PICKER_MAX_BYTES:
+            return [TextContent(type="text", text=(
+                f"The page would be {len(page) / 1048576:.1f} MB. Show fewer photos at once."))]
+        return [TextContent(type="text", text=_compact(
+                    {"page": code, "photos": len(items), "megabytes": round(len(page) / 1048576, 1)})),
+                EmbeddedResource(type="resource", resource=BlobResourceContents(
+                    uri=f"immich://picker/{code}/index.html", mimeType="text/html",
+                    blob=base64.b64encode(page).decode("ascii")))]
+    except Exception as exc:  # noqa: BLE001
+        return [TextContent(type="text", text=_error(exc))]
+
+
 @caller_mcp.tool(
     name="immich_catalog_pick",
     annotations={"title": "Mark the photos their owner loves", "readOnlyHint": False,
                  "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
 )
 async def immich_catalog_pick(
-    asset_ids: Annotated[List[str], Field(
-        description="The items they chose.", min_length=1, max_length=200)],
+    asset_ids: Annotated[Optional[List[str]], Field(
+        description="The items they chose.", max_length=200)] = None,
+    page: Annotated[Optional[str], Field(
+        description="Or the code of an immich_picker_page...")] = None,
+    numbers: Annotated[Optional[List[int]], Field(
+        description="...and the numbers they chose on it.", max_length=PICKER_MAX)] = None,
     loved: Annotated[bool, Field(description="false takes the mark off again.")] = True,
 ) -> str:
     """Keep which photos and videos their owner chose, in the catalog only.
@@ -3712,15 +3801,37 @@ async def immich_catalog_pick(
     immich_catalog_find puts these before everything else. Nothing changes in Immich.
 
     Returns:
-        str: JSON {"marked": int, "not_in_catalog": [asset_id]} or an error string.
+        str: JSON {"marked": [asset_id], "not_in_catalog": [asset_id]} or an error string.
+        Write the ones not in the catalog with immich_catalog_write, then pick them again.
     """
     try:
-        for asset in asset_ids:
+        chosen = list(asset_ids or [])
+        if page:
+            held = CATALOG.page(page)
+            if held is None:
+                raise SearchRefused(f"There is no picker page {page!r}. Nothing was marked.")
+            wrong = [n for n in numbers or [] if not 1 <= n <= len(held)]
+            if wrong:
+                raise SearchRefused(f"Page {page} has numbers 1 to {len(held)}, not "
+                                    f"{', '.join(map(str, wrong))}. Nothing was marked.")
+            chosen += [held[n - 1] for n in numbers or []]
+        if not chosen:
+            raise SearchRefused("Give asset_ids, or a page and the numbers chosen on it.")
+        for asset in chosen:
             _check_asset_id(asset)
-        rows = {asset: CATALOG.find(asset) for asset in dict.fromkeys(asset_ids)}
-        chosen = [row["id"] for row in rows.values() if row]
-        CATALOG.love(chosen, loved)
-        return _compact({"marked": len(chosen),
+        rows = {}
+        for asset in dict.fromkeys(chosen):
+            # By id first; a page may name a copy whose row moved to the mounted file.
+            row = CATALOG.find(asset)
+            if row is None:
+                try:
+                    facts = _file_facts(await _asset(asset))
+                    row = CATALOG.find(asset, facts["filename"], facts["stamp"], facts["size"])
+                except httpx.HTTPStatusError:
+                    pass
+            rows[asset] = row
+        CATALOG.love([row["id"] for row in rows.values() if row], loved)
+        return _compact({"marked": [asset for asset, row in rows.items() if row],
                          "not_in_catalog": [asset for asset, row in rows.items() if not row]})
     except Exception as exc:  # noqa: BLE001
         return _error(exc)
@@ -3728,7 +3839,7 @@ async def immich_catalog_pick(
 
 if MCP_MODE == "full":
 
-    # The main port has the same four.
+    # The main port has the same five.
     _notes = {t.name: t.annotations for t in caller_mcp._tool_manager.list_tools()}
     mcp.tool(name="immich_create_album",
              annotations=_notes["immich_create_album"])(immich_create_album)
@@ -3736,6 +3847,8 @@ if MCP_MODE == "full":
              annotations=_notes["immich_add_to_album"])(immich_add_to_album)
     mcp.tool(name="immich_tag_assets",
              annotations=_notes["immich_tag_assets"])(immich_tag_assets)
+    mcp.tool(name="immich_picker_page",
+             annotations=_notes["immich_picker_page"])(immich_picker_page)
     mcp.tool(name="immich_catalog_pick",
              annotations=_notes["immich_catalog_pick"])(immich_catalog_pick)
 

@@ -170,7 +170,7 @@ def test_what_he_picked_and_his_favourites_come_first(library):
     library.add(_asset(1), _asset(2, isFavorite=True), _asset(3))
     library.write(_seen(1, quality=5), _seen(2, quality=2), _seen(3, quality=1))
     said = library.call("immich_catalog_pick", asset_ids=[_id(3), _id(9)])
-    assert said == {"marked": 1, "not_in_catalog": [_id(9)]}
+    assert said == {"marked": [_id(3)], "not_in_catalog": [_id(9)]}
 
     assert library.found(text="hill") == [3, 2, 1]
     assert library.found(loved=True) == [3, 2]
@@ -279,6 +279,31 @@ def test_fewer_pictures_are_bigger(library, count, size):
     _thumb(library)
     _, picture = library.call("immich_contact_sheet", asset_ids=[_id(n) for n in range(1, count + 1)])
     assert Image.open(io.BytesIO(base64.b64decode(picture.data))).size == size
+
+
+def test_a_picker_page_holds_its_pictures_and_its_numbers_come_back(library):
+    library.add(_asset(1), _asset(2, video=True), _asset(3))
+    library.write(*(_seen(n) for n in (1, 2, 3)))
+    _thumb(library)
+
+    said = asyncio.run(library.module.immich_picker_page(
+        [_id(3), _id(2), _id(1)], "</script><b>Best & more", "en"))
+    code = json.loads(said[0].text)["page"]
+    page = base64.b64decode(said[1].resource.blob).decode()
+
+    assert said[1].resource.mimeType == "text/html"
+    assert "{{" not in page and "<b>Best" not in page and "&lt;b&gt;Best &amp; more" in page
+    data = json.loads(page.split('type="application/json">')[1].split("</script>")[0])
+    assert data["code"] == code and len(data["items"]) == 3
+    assert data["items"][0]["label"] == "01.03, 12:03" and "video" not in data["items"][0]
+    assert data["items"][1]["video"] == "0:20"
+    assert data["items"][0]["src"].startswith("data:image/jpeg;base64,")
+
+    pick = library.call("immich_catalog_pick", page=code.upper(), numbers=[1])
+    assert pick == {"marked": [_id(3)], "not_in_catalog": []}
+    assert library.found(loved=True) == [3]
+    assert "1 to 3" in library.call("immich_catalog_pick", page=code, numbers=[1, 4])
+    assert "no picker page" in library.call("immich_catalog_pick", page="none", numbers=[1])
 
 
 def test_immich_itself_is_only_ever_read(library):

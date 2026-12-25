@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="{{lang}}" dir="{{dir}}">
+<head>
+<meta charset="utf-8">
+<title>{{title}}</title>
+<meta name="claude:search" content="A photo picker: a dark gallery of photographs. Tap one to see it large, tap the heart on the ones you love, then send or copy the choice.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:dark;--bg:#101211;--ink:#f3f1ea;--dim:#a9aca6;--love:#ff5a6e;--bar:#1c1f1d}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif;padding-bottom:132px;overflow-x:clip}
+header{padding:22px 16px 14px;max-width:1240px;margin:auto}
+h1{font-size:clamp(28px,7vw,44px);line-height:1.08;margin:0 0 6px;font-weight:750;text-wrap:balance}
+p{margin:0;color:var(--dim)}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(46%,260px),1fr));gap:3px;max-width:1240px;margin:auto}
+figure{margin:0;position:relative;aspect-ratio:1;background:#1a1c1b;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:-3px}
+.open{display:block;width:100%;height:100%}
+.open img{width:100%;height:100%;object-fit:cover;display:block}
+.n{position:absolute;top:8px;inset-inline-start:10px;font-size:14px;font-weight:650;text-shadow:0 0 6px #000,0 0 2px #000;pointer-events:none}
+.love{position:absolute;bottom:0;inset-inline-end:0;width:56px;height:56px;display:grid;place-items:center}
+.love svg{width:30px;height:30px;fill:#0006;stroke:#fff;stroke-width:1.8;filter:drop-shadow(0 1px 3px #000a)}
+.love[aria-pressed=true] svg{fill:var(--love);stroke:var(--love)}
+figure:has([aria-pressed=true])::after{content:"";position:absolute;inset:0;border:4px solid var(--love);pointer-events:none}
+#bar{position:fixed;inset:auto 0 0;background:var(--bar);padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;z-index:3}
+#count{flex:1 1 auto;font-weight:650}
+#bar button{min-height:46px;padding:0 20px;border-radius:23px;background:var(--love);color:#1b0508;font-weight:700}
+#bar #copy{background:#343834;color:var(--ink)}
+#bar button:disabled{opacity:.4;cursor:default}
+#note{flex-basis:100%;font-size:15px;color:var(--dim);min-height:1.4em;user-select:all;-webkit-user-select:all}
+[hidden]{display:none!important}
+dialog{border:0;padding:0;margin:0;width:100vw;height:100dvh;max-width:none;max-height:none;background:#000;color:var(--ink)}
+#strip{display:flex;height:100%;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none}
+#strip>div{flex:0 0 100%;scroll-snap-align:center;display:grid;place-items:center;position:relative;height:100%}
+#strip img{max-width:100%;max-height:100dvh;object-fit:contain}
+#strip .cap{position:absolute;bottom:22px;inset-inline-start:16px;text-shadow:0 0 6px #000,0 0 2px #000}
+#strip .love{bottom:8px;inset-inline-end:8px;width:72px;height:72px}
+#strip .love svg{width:42px;height:42px}
+#close{position:absolute;top:8px;inset-inline-end:8px;width:52px;height:52px;font-size:30px;z-index:2;text-shadow:0 0 6px #000}
+@media(prefers-reduced-motion:no-preference){.love svg{transition:transform .15s}.love:active svg{transform:scale(1.3)}}
+</style>
+</head>
+<body>
+<header><h1>{{title}}</h1><p>{{hint}}</p></header>
+<main id="grid"></main>
+<div id="bar"><span id="count"></span><button id="copy" type="button">{{copy}}</button><button id="send" type="button" hidden>{{send}}</button><span id="note" role="status"></span></div>
+<dialog id="view" aria-label="{{title}}"><button id="close" type="button" aria-label="{{close}}">×</button><div id="strip"></div></dialog>
+<script id="data" type="application/json">{{data}}</script>
+<script>
+{
+const {code, say, items} = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id), key = "picker-" + code;
+let loved = new Set();
+try { loved = new Set(JSON.parse(localStorage.getItem(key) || "[]")); } catch {}
+const el = (tag, set = {}, ...inside) => { const e = Object.assign(document.createElement(tag), set); e.append(...inside); return e; };
+const heart = n => {
+  const b = el("button", {type: "button", className: "love"});
+  b.dataset.n = n;
+  b.setAttribute("aria-label", say.love + " " + n);
+  b.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5S3.5 15.6 3.5 9.4A4.7 4.7 0 0 1 12 6.7a4.7 4.7 0 0 1 8.5 2.7c0 6.2-8.5 11.1-8.5 11.1z"/></svg>';
+  b.onclick = () => { loved.has(n) ? loved.delete(n) : loved.add(n); show(); };
+  return b;
+};
+const numbers = () => [...loved].sort((a, b) => a - b);
+const words = () => `${say.mine} ${code}: ${numbers().join(", ")}`;
+const show = () => {
+  try { localStorage.setItem(key, JSON.stringify(numbers())); } catch {}
+  for (const b of document.querySelectorAll(".love")) b.setAttribute("aria-pressed", loved.has(+b.dataset.n));
+  $("count").textContent = say.count.replace("#", loved.size);
+  $("copy").disabled = $("send").disabled = !loved.size;
+  $("note").textContent = loved.size ? words() : "";
+};
+for (const [i, item] of items.entries()) {
+  const n = i + 1, label = item.label;
+  const open = el("button", {type: "button", className: "open"}, el("img", {src: item.src, alt: label || say.photo + " " + n, loading: "lazy"}));
+  open.onclick = () => { $("view").showModal(); $("strip").children[i].scrollIntoView({behavior: "instant", inline: "center"}); };
+  $("grid").append(el("figure", {}, open, el("span", {className: "n", textContent: n + (item.video ? " ▶ " + item.video : "")}), heart(n)));
+  $("strip").append(el("div", {}, el("img", {src: item.src, alt: "", loading: "lazy"}), el("span", {className: "cap", textContent: n + (label ? " · " + label : "")}), heart(n)));
+}
+$("close").onclick = () => $("view").close();
+$("view").onkeydown = e => {
+  const step = {ArrowLeft: -1, ArrowRight: 1}[e.key];
+  if (step) { e.preventDefault(); $("strip").scrollBy({left: step * innerWidth, behavior: "instant"}); }
+};
+$("copy").onclick = () => navigator.clipboard.writeText(words())
+  .then(() => { $("note").textContent = say.copied; }, () => { $("note").textContent = words(); });
+globalThis.claude?.use?.("room").then(async room => {
+  const can = await room?.canSendToClaudeSession?.().catch(() => "off");
+  $("send").hidden = can !== "available";
+  const deliver = "userActivation" in MessageEvent.prototype ? "send" : "stage";
+  $("send").onclick = () => {
+    room.sendToClaudeSession({choice: words()}, {deliver})
+      .then(() => { $("note").textContent = say.sent; }, () => { $("note").textContent = say.failed + " " + words(); });
+  };
+}).catch(() => {});
+show();
+}
+</script>
+</body>
+</html>

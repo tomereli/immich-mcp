@@ -41,7 +41,8 @@ you: "has the hoya put out new growth since June?"
 | `immich_create_album` | create an empty album | full |
 | `immich_add_to_album` | add existing assets to an album | full |
 | `immich_tag_assets` | tag existing assets by tag **name**, created if absent | full |
-| `immich_catalog_pick` | mark the photos their owner chose, in the catalog | full |
+| `immich_picker_page` | a finished HTML page of up to 60 photos where a person marks the ones they love, in Hebrew or English | full |
+| `immich_catalog_pick` | mark the photos their owner chose, in the catalog: by id, or by a picker page's code and numbers | full |
 | `immich_catalog_write` | record what was seen in photos and videos, in the catalog | full |
 | `immich_update_album` | rename an album or change its description | full |
 | `immich_remove_from_album` | take assets out of an album; they stay in the library | full |
@@ -103,6 +104,8 @@ fill:  immich_catalog_todo(taken_after=...)   -> 24 new items and one contact sh
 use:   immich_catalog_find()                  -> the places, activities and kinds there are
        immich_catalog_find(place="...", kinds=["glacier"], min_quality=4, type="video")
 ```
+
+**Choosing is his.** `immich_picker_page` returns one HTML file with the pictures inside it: tap a photo to see it large, tap the heart on the ones you love, and send or copy back one line such as `I love, on page kxmw: 3, 7`. `immich_catalog_pick(page="kxmw", numbers=[3, 7])` keeps it, and those come first in every later find. The page loads nothing from this server, so it can be shown anywhere an agent can show a file.
 
 It is one SQLite file, `CATALOG_DB` (default `/models/catalog.sqlite`, on the same volume as the transcription model). **Nothing in it is written to Immich**: tags and descriptions there go into a sidecar beside the original, which a read-only external library cannot take.
 
@@ -240,7 +243,7 @@ MCP_PRIVATE_PORT=3001
 - `agent=sha256:<64 hex digits>` holds the SHA-256 of a token instead of the token. The caller makes a long random token, keeps it, and sends only the hash, so the token never travels. The hash itself opens nothing.
 - With `MCP_CALLER_TOKENS` empty there is no second listener. A malformed entry, a repeated name or token, a missing `MCP_PRIVATE_PORT`, or one equal to `PORT` stops the server at start; the message never quotes a token.
 
-Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets` and `immich_catalog_pick`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
+Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page` and `immich_catalog_pick`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
 
 Publish the private port on loopback or a private network, not through the Funnel.
 
