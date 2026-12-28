@@ -150,10 +150,11 @@ def load_server(monkeypatch, tmp_path):
 
     def load(mode: str = "read", immich_url: str = "http://127.0.0.1:9", build: str = "",
              callers: str = "", private_port: str = "3009", file_roots: str = "",
-             icloud: str = "", uploads: bool = True):
+             icloud: str = "", read_roots: str = "", uploads: bool = True):
         monkeypatch.setenv("MCP_CALLER_TOKENS", callers)
         monkeypatch.setenv("FILE_ROOTS", file_roots)
         monkeypatch.setenv("ICLOUD_DIR", icloud)
+        monkeypatch.setenv("READ_ROOTS", read_roots)
         monkeypatch.setenv("UPLOAD_URL", "https://pc.example/hidden/upload" if uploads else "")
         monkeypatch.setenv("UPLOAD_PRIVATE_URL",
                            "https://pc.example:8453/immich/mcp/upload" if uploads else "")

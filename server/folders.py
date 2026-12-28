@@ -4,7 +4,8 @@
 FILE_ROOTS names them, "HOST=/container;HOST=/container": the folder as a person on
 the host writes it, and where it is mounted here. A caller may use either spelling and
 is answered with the host's. The caller never chooses a root: every path is resolved,
-`..` and links included, and what lands outside the roots is refused.
+`..` and links included, and what lands outside the roots is refused. ICLOUD_DIR and
+READ_ROOTS are written the same way; immich_mcp.py says what may be done in each.
 
 Stdlib only.
 """

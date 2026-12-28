@@ -279,6 +279,58 @@ def test_a_root_that_cannot_be_honoured_stops_the_start(load_server, setting):
         load_server("full", file_roots=setting)
 
 
+# ------------------------------------------------------------ a folder only to read
+
+CAMERA = r"C:\Users\Me\Camera"
+
+
+@pytest.fixture
+def camera(tmp_path):
+    folder = tmp_path / "camera"
+    folder.mkdir()
+    (folder / "clip.mp4").write_bytes(b"from the camera")
+    return folder
+
+
+@pytest.fixture
+def with_camera(load_server, library, videos, icloud, camera):
+    return load_server("full", immich_url=library.url, callers=CALLERS,
+                       file_roots="%s=%s" % (HOST, videos), icloud="%s=%s" % (CLOUD, icloud),
+                       read_roots="%s=%s" % (CAMERA, camera))
+
+
+def test_a_read_only_folder_is_uploaded_from(with_camera, camera):
+    assert _upload(with_camera, path=CAMERA + r"\clip.mp4")["files"][0]["status"] == "created"
+    assert _upload(with_camera, folder=CAMERA)["files"][0]["status"] == "duplicate"
+    assert (camera / "clip.mp4").read_bytes() == b"from the camera"
+
+
+def test_nothing_in_a_read_only_folder_is_moved_deleted_or_written(with_camera, camera, videos):
+    clip = CAMERA + r"\clip.mp4"
+    _upload(with_camera, path=clip)  # having uploaded it gives no right to it
+    for path in (clip, str(camera / "clip.mp4")):
+        assert "refused" in _delete(with_camera, path)
+        assert "refused" in _call(with_camera, "immich_move_file",
+                                  {"path": path, "to": HOST + r"\x.mp4"})[0].text
+    assert "refused" in _call(with_camera, "immich_move_file",
+                              {"path": FILM, "to": CAMERA + r"\x.mp4"})[0].text
+    assert [p.name for p in camera.iterdir()] == ["clip.mp4"]
+    assert (videos / "Trip" / "Trailer one.mp4").exists()
+
+
+def test_an_outside_agent_has_no_read_only_folder_and_is_not_told_of_it(with_camera, library):
+    said = _as_caller(with_camera, "immich_upload_file", {"path": CAMERA + r"\clip.mp4"})[0]["text"]
+    assert "not in a folder" in said and "Camera" not in said.split("Those are:")[1]
+    assert library.seen == [] and _uploads(library) == []
+
+
+@pytest.mark.parametrize("read", [HOST + r"\Trip=/readonly", CLOUD + "=/readonly",
+                                  CAMERA + "=/videos/camera"])
+def test_a_read_only_folder_that_another_reaches_stops_the_start(load_server, read):
+    with pytest.raises(SystemExit, match="READ_ROOTS"):
+        load_server("full", file_roots=HOST + "=/videos", icloud=CLOUD + "=/icloud", read_roots=read)
+
+
 # ------------------------------------------------------------ moving and deleting
 
 def test_a_file_is_moved_and_its_new_path_returned(server, videos):
