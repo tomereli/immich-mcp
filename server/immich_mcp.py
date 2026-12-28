@@ -97,12 +97,18 @@ def _folders(setting: str) -> folders.Folders:
                          "two folders.")
 
 
+# READ_ROOTS, written the same way: folders files are only uploaded from, mounted read-only.
 FOLDERS, ICLOUD = _folders("FILE_ROOTS"), _folders("ICLOUD_DIR")
+READ_ONLY = _folders("READ_ROOTS")
 if len(ICLOUD.roots) > 1:
     raise SystemExit("ICLOUD_DIR names more than one folder.")
 if any(folders.overlap(root, cloud) for root in FOLDERS.roots for cloud in ICLOUD.roots):
     raise SystemExit("FILE_ROOTS and ICLOUD_DIR overlap, so his own photos could be deleted.")
-EVERY_FOLDER = folders.Folders(ICLOUD.roots + FOLDERS.roots)
+if any(folders.overlap(root, other) for root in READ_ONLY.roots
+       for other in FOLDERS.roots + ICLOUD.roots):
+    raise SystemExit("READ_ROOTS overlaps FILE_ROOTS or ICLOUD_DIR, so what is only to be read "
+                     "could be moved or deleted.")
+EVERY_FOLDER = folders.Folders(ICLOUD.roots + FOLDERS.roots)  # not READ_ONLY: it is never changed
 UPLOAD_LEDGER = ledger.Ledger(os.environ.get("UPLOAD_LEDGER", "").strip() or "/models/uploads.sqlite")
 
 # Where a file is sent to with a ticket (immich_upload_ticket): the address that leads from
@@ -3925,6 +3931,14 @@ async def _store_file(real: str, name: str, sha1: str, taken_at: Optional[str]) 
     return {"asset_id": made.get("id"), "status": made.get("status")}
 
 
+def _upload_from() -> folders.Folders:
+    """The folders this caller may upload from. READ_ROOTS is for the main port alone: an
+    outside agent is not even told what is in it."""
+    if _caller_name.get() != MAIN_PORT:
+        return FOLDERS
+    return folders.Folders(FOLDERS.roots + READ_ONLY.roots)
+
+
 def _check_name(filename: str) -> None:
     if re.search(r"[\\/\x00-\x1f]", filename):
         raise folders.Refused("filename is a name, not a path.")
@@ -4042,8 +4056,9 @@ async def immich_upload_file(
         to_immich, to_icloud = destination != UploadTo.ICLOUD, destination != UploadTo.IMMICH
         _check_destination(destination, album_name)
         when = _taken(taken_at)
+        here = _upload_from()
         named = ([path] if path else list(dict.fromkeys(paths)) if paths
-                 else FOLDERS.listing(folder, glob))
+                 else here.listing(folder, glob))
         if not named:
             raise folders.Refused("No file in that folder fits.")
         if len(named) > UPLOAD_MAX_FILES:
@@ -4060,7 +4075,7 @@ async def immich_upload_file(
             result: Dict[str, Any] = {"path": one}
             results.append(result)
             try:
-                found = FOLDERS.file(one)
+                found = here.file(one)
                 result["path"] = found.shown
                 ready.append((result, found.real))
             except (folders.Refused, OSError) as exc:
