@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 
 from starlette.testclient import TestClient
@@ -85,6 +86,21 @@ def test_a_record_that_cannot_be_written_refuses_nobody(load_server, monkeypatch
     with TestClient(module.app) as client:
         assert _rpc(client, "test-bearer").status_code == 200
     assert module.ACCESS.block()["ok"] is False
+
+
+def test_a_day_older_than_thirty_is_removed_and_a_younger_one_stays(load_server, tmp_path):
+    folder = tmp_path / "access"
+    folder.mkdir()
+    old, young = (time.strftime("%Y-%m-%d", time.gmtime(time.time() - days * 86400))
+                  for days in (32, 28))
+    for day in (old, young):
+        (folder / (day + ".jsonl")).write_text("", encoding="utf-8")
+    module = load_server("read")
+    with TestClient(module.app) as client:
+        assert _rpc(client, "test-bearer").status_code == 200
+    kept = {f.stem for f in folder.glob("*.jsonl")}
+    assert old not in kept
+    assert young in kept and len(kept) == 2
 
 
 def test_the_image_carries_every_module_the_server_imports():
