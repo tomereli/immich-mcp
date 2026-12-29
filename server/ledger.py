@@ -42,6 +42,14 @@ CREATE TABLE IF NOT EXISTS tickets (
   caller TEXT NOT NULL,
   at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT
 );
+CREATE TABLE IF NOT EXISTS downloads (  -- tickets too, for the way out
+  id INTEGER PRIMARY KEY,
+  hash TEXT NOT NULL,
+  asset_id TEXT NOT NULL,
+  private INTEGER NOT NULL,
+  caller TEXT NOT NULL,
+  at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT
+);
 """
 
 
@@ -95,28 +103,44 @@ class Ledger:
     def issue(self, filename: str, size: int, private: bool, wants: Dict[str, Any], caller: str,
               seconds: int) -> tuple:
         """(ticket, when it expires): good for one upload of this file."""
-        ticket = secrets.token_urlsafe(32)
-        expires = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
-        with self.open() as db, db:
-            db.execute("INSERT INTO tickets (hash, filename, size, private, wants, caller, at,"
-                       " expires_at) VALUES (?,?,?,?,?,?,?,?)",
-                       (hashlib.sha256(ticket.encode()).hexdigest(), filename, size, int(private),
-                        json.dumps(wants), caller, _now(), expires))
-        return ticket, expires
+        return self._issue("tickets", seconds, filename=filename, size=size, private=int(private),
+                           wants=json.dumps(wants), caller=caller)
+
+    def issue_download(self, asset_id: str, private: bool, caller: str, seconds: int) -> tuple:
+        """(ticket, when it expires): good for one download of this asset."""
+        return self._issue("downloads", seconds, asset_id=asset_id, private=int(private),
+                           caller=caller)
 
     def take(self, ticket: str, private: bool) -> Optional[Dict[str, Any]]:
-        """What a ticket is for, and from now on it is used. None when it is no good."""
+        """What an upload's ticket is for, and from now on it is used. None when it is no good."""
+        taken = self._take("tickets", ticket, private)
+        return taken and {**taken, "wants": json.loads(taken["wants"])}
+
+    def take_download(self, ticket: str, private: bool) -> Optional[Dict[str, Any]]:
+        return self._take("downloads", ticket, private)
+
+    def _issue(self, table: str, seconds: int, **what: Any) -> tuple:
+        ticket = secrets.token_urlsafe(32)
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+        row = {**what, "hash": hashlib.sha256(ticket.encode()).hexdigest(), "at": _now(),
+               "expires_at": expires}
+        with self.open() as db, db:
+            db.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                       tuple(row.values()))
+        return ticket, expires
+
+    def _take(self, table: str, ticket: str, private: bool) -> Optional[Dict[str, Any]]:
         given, now = hashlib.sha256(ticket.encode()).hexdigest(), datetime.now(timezone.utc)
         with self.open() as db, db:
-            fits = [dict(r) for r in db.execute("SELECT * FROM tickets WHERE used_at IS NULL")
+            fits = [dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE used_at IS NULL")
                     if hmac.compare_digest(r["hash"], given)]
             for t in fits:
                 if bool(t["private"]) != private or datetime.fromisoformat(t["expires_at"]) <= now:
                     return None
-                # Of two uploads at once, one changes the row.
-                if db.execute("UPDATE tickets SET used_at = ? WHERE id = ? AND used_at IS NULL",
+                # Of two requests at once, one changes the row.
+                if db.execute(f"UPDATE {table} SET used_at = ? WHERE id = ? AND used_at IS NULL",
                               (_now(), t["id"])).rowcount == 1:
-                    return {**t, "wants": json.loads(t["wants"])}
+                    return t
         return None
 
     def ours(self, destination: str, item: str, sha1: Optional[str] = None) -> bool:

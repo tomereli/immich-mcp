@@ -49,6 +49,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_delete_album` | delete an album; its photographs stay in the library | full |
 | `immich_upload_file` | upload photos and videos that are on this machine's disk into an Immich album **by name**, into iCloud Photos, or both: one path, several, or a folder and a glob; returns a link to each | full |
 | `immich_upload_ticket` | an address, good once and for 15 minutes, to send a file to from **another** machine; then the same as `immich_upload_file` | full |
+| `immich_download_ticket` | an address, good once and for 15 minutes, to download the original of a photo or video from to **another** machine, by asset id or by file name; 2 GB at most | full |
 | `immich_move_file` | move or rename a media file on this machine's disk, never onto an existing one | full |
 | `immich_delete_file` | delete a media file from this machine's disk, for good | full |
 | `cleanup_media` | list a project's old drafts, and remove them once a person said yes to that list | full |
@@ -235,7 +236,7 @@ docker compose up -d --build
 curl http://localhost:3000/healthz
 ```
 
-`{"ok":true,...}` means it is up. `/healthz` is deliberately the **only** open route, and only on the main port. `/upload/<ticket>` takes a `PUT` or `POST` with a valid ticket and nothing else.
+`{"ok":true,...}` means it is up. `/healthz` is deliberately the **only** open route, and only on the main port. `/upload/<ticket>` takes a `PUT` or `POST` with a valid ticket and nothing else, and `/download/<ticket>` a `GET`.
 
 To run it somewhere other than Immich's own compose project, drop `depends_on` and point `IMMICH_URL` at a reachable address.
 
@@ -273,7 +274,17 @@ MCP_PRIVATE_PORT=3001
 - `agent=sha256:<64 hex digits>` holds the SHA-256 of a token instead of the token. The caller makes a long random token, keeps it, and sends only the hash, so the token never travels. The hash itself opens nothing.
 - With `MCP_CALLER_TOKENS` empty there is no second listener. A malformed entry, a repeated name or token, a missing `MCP_PRIVATE_PORT`, or one equal to `PORT` stops the server at start; the message never quotes a token.
 
-Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page`, `immich_catalog_pick`, `immich_upload_file`, `immich_upload_ticket`, `immich_move_file`, `immich_delete_file`, `immich_trash_assets` and `cleanup_media`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` is the way to the full file.
+Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page`, `immich_catalog_pick`, `immich_upload_file`, `immich_upload_ticket`, `immich_download_ticket`, `immich_move_file`, `immich_delete_file`, `immich_trash_assets` and `cleanup_media`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` and `immich_download_ticket` are the ways to the full file.
+
+**Getting a file out.** `immich_get_original` puts the file inside the MCP answer, so it is capped at `MCP_VIDEO_CLIP_MAX_MB` and costs the model's context what it weighs. `immich_download_ticket` answers with an address and a command instead, and the file goes over HTTP:
+
+```
+immich_download_ticket(asset_id="...")      or filename="IMG_1234.MOV"
+  -> {"download_url", "expires_at", "filename", "size", "type", "command"}
+curl -sS --fail -o "IMG_1234.MOV" "<download_url>"
+```
+
+The original is streamed from Immich byte for byte, up to 2 GB. The ticket works once, for 15 minutes, on the listener that gave it; used, expired and invented ones all get the same 404. The whole file is sent whatever `Range` asks for, so a download that breaks needs a new ticket. The ledger keeps the ticket's hash, the asset id, the caller and the times, in `downloads`. The address is `UPLOAD_URL` or `UPLOAD_PRIVATE_URL` with `/download` for `/upload`, so it needs no route of its own, and a listener without one gives no tickets.
 
 Publish the private port on loopback or a private network, not through the Funnel.
 
