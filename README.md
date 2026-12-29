@@ -25,6 +25,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_catalog_find` | the photos and video moments to use, best first, by place, activity, kind, person, day, words or what their owner loved; with no arguments, the overview of what there is | read |
 | `immich_catalog_todo` | what nobody has looked at yet in a date range or album, with one picture of up to 24 of them | read |
 | `immich_contact_sheet` | up to 24 photos as one numbered image | read |
+| `immich_health` | what the server runs, and who has been calling it: calls beside the usual, refused calls, addresses not seen before - see [Who has been calling](#who-has-been-calling) | read |
 | `immich_whats_new` | what was uploaded to Immich since a moment (default 7 days): a summary per album (count, capture-date range, 3 sample ids), or one album's new assets paged with `album_id` (`none` for those in no album) | read |
 | `immich_list_unfiled_assets` | photos in no album yet — the inbox a phone's auto-backup fills | read |
 | `immich_get_video_frames` | still frames from a video at chosen timestamps, as images | read |
@@ -291,6 +292,14 @@ Publish the private port on loopback or a private network, not through the Funne
 `ops/caller_key.py` does this on the machine that runs the server, for a container `docker compose` started: `status`, `add NAME --sha256 HEX` and `revoke NAME`. It edits the one line in the running project's `.env`, publishes the private listener on `127.0.0.1:3103`, recreates the container, runs `ops/verify.py`, and puts everything back if any of that fails. `ops/publish.json` is the `tailscale serve` line for that port: the tailnet only.
 
 `immich_tag_assets` needs an Immich API key with the `tag.create`, `tag.asset` and `asset.update` permissions. Tagging writes no file here, but Immich itself does: it records an asset's tags in an `.xmp` sidecar next to the original.
+
+### Who has been calling
+
+Every request to `/mcp`, on either listener and refused ones too, is one line in `ACCESS_DIR` (default `/models/access`, one file a day, 30 days): the time, the JSON-RPC method and the tool's name, the HTTP status, the address it came from, the user agent, and the **name** of the key that opened the door. Never the arguments, the answer, or a token, the ones that were tried included.
+
+`immich_health` sums it up under `access`: calls in the last day and hour beside the usual, refused calls with why and from where, and callers from an address that has not been seen before. The first week is for learning the usual addresses. A caller with a key of its own is not offered this tool.
+
+The address is the one Tailscale puts in `X-Forwarded-For`, and it is believed only from the machine the container runs on; behind another proxy every call reads as that proxy's. `ACCESS_KNOWN=name=cidr,name=cidr` names networks of your own. Tickets for `/upload` and `/download` are in the ledger, not here.
 
 ### Why the token matters more than it looks
 

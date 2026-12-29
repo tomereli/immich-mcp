@@ -1,0 +1,3 @@
+# The same bytes in every app that carries it, compared by hash
+# (test_house_files_are_the_house_files), so LF wherever it lands.
+server/access.py text eol=lf

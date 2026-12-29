@@ -164,6 +164,7 @@ def load_server(monkeypatch, tmp_path):
         monkeypatch.setenv("UPLOAD_PRIVATE_URL",
                            "https://pc.example:8453/immich/mcp/upload" if uploads else "")
         monkeypatch.setenv("UPLOAD_LEDGER", str(tmp_path / "uploads.sqlite"))
+        monkeypatch.setenv("ACCESS_DIR", str(tmp_path / "access"))
         monkeypatch.setenv("MCP_PRIVATE_PORT", private_port)
         monkeypatch.setenv("CATALOG_DB", str(tmp_path / "catalog.sqlite"))
         monkeypatch.setenv("IMMICH_API_KEY", "test-immich-key")

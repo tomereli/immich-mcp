@@ -1,0 +1,10 @@
+{
+ "files": {
+  "access.py": "a22cedde97614ae21b4d04e50126b6137563ec6432685f0672efb7cbeac47de0"
+ },
+ "house": "tomereli/aisdlc house",
+ "paths": {
+  "access.py": "server/access.py"
+ },
+ "version": "4"
+}

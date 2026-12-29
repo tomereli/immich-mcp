@@ -33,6 +33,7 @@ ADDED = {"immich_create_album", "immich_add_to_album", "immich_tag_assets",
 REFUSED = {"immich_upload_image", "immich_restore_assets",
            "immich_update_album", "immich_delete_album", "immich_remove_from_album",
            "immich_sync_google_album", "immich_sync_status", "immich_catalog_write"}
+MAIN_ONLY = {"immich_health"}  # reads, and says who calls: not a caller's to know
 SECOND = "22222222-2222-3333-4444-555555555555"
 TAG = "33333333-2222-4333-8444-555555555555"
 
@@ -144,7 +145,7 @@ def test_a_caller_is_offered_the_read_tools_and_its_own(load_server, mode):
     with TestClient(module.private_app) as client:
         tools = _rpc(client, "agent-secret").json()["result"]["tools"]
     listed = {t["name"] for t in tools}
-    assert listed == tree_tools.expected("read") | ADDED
+    assert listed == tree_tools.expected("read") - MAIN_ONLY | ADDED
     assert not listed & REFUSED
 
 
