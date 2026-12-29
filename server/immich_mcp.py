@@ -55,6 +55,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
+import access
 import catalog
 import folders
 import ledger
@@ -111,6 +112,8 @@ if any(folders.overlap(root, other) for root in READ_ONLY.roots
                      "could be moved or deleted.")
 EVERY_FOLDER = folders.Folders(ICLOUD.roots + FOLDERS.roots)  # not READ_ONLY: it is never changed
 UPLOAD_LEDGER = ledger.Ledger(os.environ.get("UPLOAD_LEDGER", "").strip() or "/models/uploads.sqlite")
+# Who called /mcp on either listener, refused calls too: one line a request, 30 days.
+ACCESS = access.Access(os.environ.get("ACCESS_DIR", "").strip() or "/models/access")
 
 # Where a file is sent to with a ticket (immich_upload_ticket): the address that leads from
 # outside to this server's /upload, per listener. ops/autodeploy.py reads both off
@@ -5557,6 +5560,33 @@ if MCP_MODE == "full":
                            "remembered_albums": albums}, ensure_ascii=False, indent=1)
 
 
+# --------------------------------------------------------------------------- health
+
+
+# On `mcp` and below caller_mcp, so a caller with a key of its own is not told who else calls.
+@mcp.tool(
+    name="immich_health",
+    annotations={"title": "What this server runs and who has been calling it",
+                 "readOnlyHint": True, "destructiveHint": False,
+                 "idempotentHint": True, "openWorldHint": False},
+)
+async def immich_health() -> str:
+    """The build and mode of this server, and who has been calling its MCP endpoint.
+
+    `access` is counts, times, addresses and tool names, never what was asked or
+    answered: calls in the last day beside the usual, refused calls with why and
+    from where, callers from an address not seen before (unknown_24h), and callers
+    first seen this week (new_callers_7d). Until `learning_until` a new address says
+    nothing yet.
+
+    Returns:
+        str: JSON {"build": str, "mode": "read"|"full", "access": {...}}
+    """
+    return json.dumps({"build": BUILD_SHA, "mode": MCP_MODE,
+                       "access": await asyncio.to_thread(ACCESS.block)},
+                      ensure_ascii=False, indent=1)
+
+
 # --------------------------------------------------------------------------- transport
 
 
@@ -5627,6 +5657,7 @@ class BearerAuth(BaseHTTPMiddleware):
 
         if whose is not None:
             _caller_name.set(whose)  # this request's own context
+            access.opened(request.scope, whose)
             return await call_next(request)
 
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -5648,12 +5679,14 @@ def _with_tickets(served: Any, private: bool) -> Any:
 app = _with_tickets(mcp.streamable_http_app(), private=False)
 app.router.routes.append(Route("/healthz", _healthz))
 app.add_middleware(BearerAuth, digests={MAIN_PORT: _sha256(MCP_BEARER_TOKEN)}, allow_query=ALLOW_QUERY_TOKEN)
+app.add_middleware(access.AccessRecord, access=ACCESS)  # last, so it is outside the gate
 
 # The private listener: /mcp and what its own tickets open, a token in the header and never in the URL.
 private_app = None
 if CALLER_TOKENS:
     private_app = _with_tickets(caller_mcp.streamable_http_app(), private=True)
     private_app.add_middleware(BearerAuth, digests={name: _digest(t) for name, t in CALLER_TOKENS.items()})
+    private_app.add_middleware(access.AccessRecord, access=ACCESS)
 
 
 class RedactToken(logging.Filter):
