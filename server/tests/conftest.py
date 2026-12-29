@@ -28,7 +28,8 @@ sys.path.insert(0, str(SERVER.parent))
 class FakeImmich:
     """GET /api/assets/<id> is the JSON put in `assets`; GET
     /api/assets/<id>/original is the file put in `files`, with Range, the
-    way Immich serves it. Any other GET is answered by `gets[path](query)`, a
+    way Immich serves it; with an event in `held`, the second half waits for
+    it. Any other GET is answered by `gets[path](query)`, a
     POST by `posts[path](body)`, a PUT by `puts[path](body)` and a DELETE by
     `deletes[path](body)`, each called with what the request carried; `posted`,
     `put` and `deleted` record them as (path, body). A multipart body is {"multipart": <raw bytes>}. Every request must
@@ -38,6 +39,7 @@ class FakeImmich:
         self.key = key
         self.assets: dict[str, dict] = {}
         self.files: dict[str, Path] = {}
+        self.held: dict[str, threading.Event] = {}
         self.gets: dict = {}
         self.posts: dict = {}
         self.posted: list[tuple[str, dict]] = []
@@ -95,10 +97,10 @@ class FakeImmich:
                                       "application/json")
                 if (parts[:2] == ["api", "assets"] and len(parts) == 4
                         and parts[3] == "original" and parts[2] in fake.files):
-                    return self._file(fake.files[parts[2]].read_bytes())
+                    return self._file(fake.files[parts[2]].read_bytes(), fake.held.get(parts[2]))
                 return self._send(404, b"{}", "application/json")
 
-            def _file(self, data: bytes):
+            def _file(self, data: bytes, held=None):
                 rng = self.headers.get("Range", "")
                 if rng.startswith("bytes="):
                     lo, _, hi = rng[6:].partition("-")
@@ -116,7 +118,10 @@ class FakeImmich:
                 self.send_header("Content-Type", "video/mp4")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                half = len(body) // 2 if held else len(body)
+                self.wfile.write(body[:half])
+                if held and held.wait(10):
+                    self.wfile.write(body[half:])
 
             def _send(self, code: int, body: bytes, kind: str):
                 self.send_response(code)

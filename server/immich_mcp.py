@@ -42,6 +42,7 @@ from enum import Enum
 from typing import Annotated, Any, Dict, List, Optional
 from urllib.parse import quote
 
+import anyio
 import httpx
 from PIL import Image as PILImage, ImageDraw, ImageFont
 from mcp.server.fastmcp import FastMCP
@@ -51,7 +52,7 @@ from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, Text
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import ClientDisconnect
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 import catalog
@@ -113,7 +114,8 @@ UPLOAD_LEDGER = ledger.Ledger(os.environ.get("UPLOAD_LEDGER", "").strip() or "/m
 
 # Where a file is sent to with a ticket (immich_upload_ticket): the address that leads from
 # outside to this server's /upload, per listener. ops/autodeploy.py reads both off
-# Tailscale. Empty: that listener gives no tickets.
+# Tailscale. A download (immich_download_ticket) has the same address with /download for
+# /upload. Empty: that listener gives no tickets.
 UPLOAD_URL = os.environ.get("UPLOAD_URL", "").strip().rstrip("/")
 UPLOAD_PRIVATE_URL = os.environ.get("UPLOAD_PRIVATE_URL", "").strip().rstrip("/")
 
@@ -212,7 +214,7 @@ _TRANSPORT = {"stateless_http": True, "json_response": True,
 mcp = FastMCP("immich_mcp", **_TRANSPORT)
 
 # The most a caller token gets: the long edge of an image, and the p of a clip.
-# immich_get_original is the one way past them.
+# immich_get_original and immich_download_ticket are the ways past them.
 CALLER_LONG_EDGE = 1600
 CALLER_CLIP_P = 720
 _for_a_caller: contextvars.ContextVar[bool] = contextvars.ContextVar("for_a_caller", default=False)
@@ -1333,6 +1335,56 @@ async def _fetch_original(asset_id: str, cap: float) -> tuple:
         raise ImmichDown(str(exc)) from exc
 
 
+async def _open_original(asset_id: str, **headers: str) -> tuple:
+    """(client, response, size) of the stored file, its body not read yet. Whoever calls
+    closes both, the response first."""
+    # No timeout applies while the one downloading is slow, only while Immich is.
+    client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+    try:
+        resp = await client.send(client.build_request(
+            "GET", f"{IMMICH_URL}/api/assets/{asset_id}/original",
+            headers={**_headers(), "Accept": "*/*", "Accept-Encoding": "identity", **headers}),
+            stream=True)
+        resp.raise_for_status()
+        size = (resp.headers.get("content-range", "").rpartition("/")[2]
+                if resp.status_code == 206 else resp.headers.get("content-length", ""))
+        if not size.isdigit():
+            raise SearchRefused("Immich did not say how large the file is.")
+        return client, resp, int(size)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+        await client.aclose()
+        raise ImmichDown(str(exc)) from exc
+    except BaseException:
+        await client.aclose()
+        raise
+
+
+async def _asset_named(asset_id: Optional[str], filename: Optional[str]) -> Dict[str, Any]:
+    """The one asset with this id, or with this file name. SearchRefused when there is not
+    exactly one."""
+    asset_id, filename = (asset_id or "").strip(), (filename or "").strip()
+    if bool(asset_id) == bool(filename):
+        raise SearchRefused("Pass exactly one of asset_id or filename.")
+    if filename:
+        # Immich matches part of a name; only the whole of it counts here.
+        named = [a for a in await _search_all({"originalFileName": filename})
+                 if (a.get("originalFileName") or "").casefold() == filename.casefold()]
+        if not named:
+            raise SearchRefused(f"No asset in Immich is called {filename}. immich_search finds "
+                                "assets by date, place, person or content.")
+        if len(named) > 1:
+            listed = "; ".join(f"{a.get('id')} taken {a.get('fileCreatedAt')}"
+                               for a in named[:20])
+            raise SearchRefused(f"{len(named)} assets are called {filename}. Call again with the "
+                                f"asset_id of one: {listed}"
+                                + ("; and more." if len(named) > 20 else "."))
+        asset_id = named[0].get("id") or ""
+    if not _UUID_RE.match(asset_id):
+        raise SearchRefused("asset_id must be an id from a listing or a search. To ask by file "
+                            "name, pass filename.")
+    return {**await _asset(asset_id), "id": asset_id}
+
+
 @mcp.tool(
     name="immich_get_original",
     annotations={
@@ -1358,7 +1410,8 @@ async def immich_get_original(
     far smaller.
 
     The file is capped at MCP_VIDEO_CLIP_MAX_MB (20 by default), as clips are.
-    Over it, the call is refused with the file's size.
+    Over it, the call is refused with the file's size. immich_download_ticket, where
+    it is offered, has no such cap and keeps the file out of the conversation.
 
     Returns:
         list: a TextContent line (file name, asset id, size, type), then an
@@ -1368,34 +1421,16 @@ async def immich_get_original(
         return [TextContent(type="text", text=text)]
 
     try:
-        asset_id, filename = (asset_id or "").strip(), (filename or "").strip()
-        if bool(asset_id) == bool(filename):
-            return say("Pass exactly one of asset_id or filename.")
-        if filename:
-            # Immich matches part of a name; only the whole of it counts here.
-            named = [a for a in await _search_all({"originalFileName": filename})
-                     if (a.get("originalFileName") or "").casefold() == filename.casefold()]
-            if not named:
-                return say(f"No asset in Immich is called {filename}. immich_search finds "
-                           "assets by date, place, person or content.")
-            if len(named) > 1:
-                listed = "; ".join(f"{a.get('id')} taken {a.get('fileCreatedAt')}"
-                                   for a in named[:20])
-                return say(f"{len(named)} assets are called {filename}. Call again with the "
-                           f"asset_id of one: {listed}"
-                           + ("; and more." if len(named) > 20 else "."))
-            asset_id = named[0].get("id") or ""
-        if not _UUID_RE.match(asset_id):
-            return say("asset_id must be an id from a listing or a search. To ask by file "
-                       "name, pass filename.")
-
-        meta = await _asset(asset_id)
+        meta = await _asset_named(asset_id, filename)
+        asset_id = meta["id"]
         name = meta.get("originalFileName") or asset_id
         cap = VIDEO_CLIP_MAX_MB * 1024 * 1024
 
         def over(size: Optional[int]) -> list:
             big = f"{size / 1048576:.1f} MB" if size else f"more than {VIDEO_CLIP_MAX_MB:g} MB"
             return say(f"{name} is {big}, over the {VIDEO_CLIP_MAX_MB:g} MB cap for one answer. "
+                       + ("immich_download_ticket gives an address to download it whole from. "
+                          if _for_a_caller.get() or MCP_MODE == "full" else "")
                        + ("immich_get_video_clip cuts a window of it."
                           if meta.get("type") == "VIDEO" else
                           "immich_get_image returns it smaller."))
@@ -4292,6 +4327,124 @@ def _upload_route(private: bool) -> Any:
     return take
 
 
+# The other way: a ticket for an asset, and its original from /download/<ticket>, passed on
+# from Immich as it arrives.
+
+_DOWNLOAD_PATH = re.compile(r"(?:/mcp)?/download/([A-Za-z0-9_-]{22,128})")
+# What a file name may not hold on some system, or would not stay inside double quotes in
+# some shell. PowerShell takes the curly quotes for quotes too.
+_NOT_IN_A_NAME = re.compile(r"""[\\/:*?"<>|$`%!“”„]""")
+
+
+def _name_to_save(meta: Dict[str, Any]) -> str:
+    """The asset's file name, safe in a command and a header. It came from whoever made the
+    file."""
+    name = _NOT_IN_A_NAME.sub("_", meta.get("originalFileName") or "")
+    name = "".join(c if c.isprintable() else "_" for c in name)
+    return name.lstrip(" .-").rstrip(" .") or meta["id"]
+
+
+def _download_base(private: bool) -> str:
+    """The address of /download on a listener: beside its /upload, under the same mount."""
+    base = UPLOAD_PRIVATE_URL if private else UPLOAD_URL
+    if not base.endswith("/upload"):
+        raise folders.Refused(
+            "This server cannot give a file to another machine: it does not know the address "
+            f"that leads to it ({'UPLOAD_PRIVATE_URL' if private else 'UPLOAD_URL'} is "
+            f"{'not one that ends in /upload' if base else 'empty'}). The deploy sets it when "
+            "Tailscale has a route to this listener.")
+    return base.removesuffix("/upload") + "/download"
+
+
+@caller_mcp.tool(
+    name="immich_download_ticket",
+    annotations={"title": "Download a photo or video to another machine", "readOnlyHint": True,
+                 "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+)
+async def immich_download_ticket(
+    asset_id: Annotated[Optional[str], Field(
+        description="Asset id from any listing or search. Pass this or filename.")] = None,
+    filename: Annotated[Optional[str], Field(
+        description="The file's name in Immich, e.g. IMG_1234.MOV, in any case. If several "
+                    "assets carry it, they are listed and there is no ticket.")] = None,
+) -> str:
+    """Download the ORIGINAL file of one photo or video, of up to 2 GB, to where you are.
+
+    This returns an address for this one file. Then fetch it yourself, from the shell where
+    the file is wanted, with the command in the answer: it saves the file in the current
+    folder. Its bytes never pass through the conversation. The address works once, for 15
+    minutes; if the download breaks, ask for a new one. It is a secret: use it, and do not
+    show or store it.
+
+    To look at a picture use immich_get_image; for a piece of a video,
+    immich_get_video_clip.
+
+    Returns:
+        str: JSON {"download_url": str, "expires_at": str, "filename": str, "size": bytes,
+             "type": str, "command": str} or an error string.
+    """
+    try:
+        private = _for_a_caller.get()
+        base = _download_base(private)
+        meta = await _asset_named(asset_id, filename)
+        # One byte: proof that the key may read the file, and its size.
+        client, stored, size = await _open_original(meta["id"], Range="bytes=0-0")
+        await stored.aclose()
+        await client.aclose()
+        name = meta.get("originalFileName") or meta["id"]
+        if size > UPLOAD_MAX_BYTES:
+            raise folders.Refused(f"{name} is {size / 1048576:.1f} MB, over the "
+                                  f"{UPLOAD_MAX_BYTES / 1024 ** 3:.3g} GB a ticket is given for.")
+        ticket, expires = UPLOAD_LEDGER.issue_download(
+            meta["id"], private, _caller_name.get(), TICKET_SECONDS)
+        url = f"{base}/{ticket}"
+        return json.dumps(
+            {"download_url": url, "expires_at": expires, "filename": name, "size": size,
+             "type": (meta.get("originalMimeType") or stored.headers.get("content-type")
+                      or "application/octet-stream"),
+             "command": f'curl -sS --fail -o "{_name_to_save(meta)}" "{url}"'},
+            ensure_ascii=False, indent=1)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+class _PassedOn(StreamingResponse):
+    """Immich's answer, chunk by chunk; its connection closes however this ends."""
+
+    def __init__(self, client: httpx.AsyncClient, stored: httpx.Response, headers: Dict[str, str]):
+        super().__init__(stored.aiter_raw(), headers=headers)
+        self.client, self.stored = client, stored
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.stored.aclose()
+                await self.client.aclose()
+
+
+def _download_route(private: bool) -> Any:
+    async def give(request: Any) -> Any:
+        ticket = UPLOAD_LEDGER.take_download(request.path_params["ticket"], private)
+        if ticket is None:
+            return JSONResponse({"error": "No such ticket: it is unknown, used or expired. Ask "
+                                          "immich_download_ticket for a new one."}, 404)
+        try:
+            meta = {**await _asset(ticket["asset_id"]), "id": ticket["asset_id"]}
+            client, stored, size = await _open_original(ticket["asset_id"])
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"error": f"{_error(exc)} Ask immich_download_ticket for a new "
+                                          "address to try again."}, 502)
+        return _PassedOn(client, stored, {
+            "Content-Length": str(size),
+            "Content-Type": stored.headers.get("content-type") or "application/octet-stream",
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(_name_to_save(meta), safe='')}",
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    return give
+
+
 def _own_file(path: str) -> folders.Found:
     """A file that may be moved or deleted: any under FILE_ROOTS, and in the iCloud folder
     only one an upload put there, with the bytes it had. The rest there is the owner's."""
@@ -4516,7 +4669,7 @@ async def cleanup_media(
 
 if MCP_MODE == "full":
 
-    # The main port has the same eleven.
+    # The main port has the same twelve.
     _notes = {t.name: t.annotations for t in caller_mcp._tool_manager.list_tools()}
     mcp.tool(name="immich_create_album",
              annotations=_notes["immich_create_album"])(immich_create_album)
@@ -4532,6 +4685,8 @@ if MCP_MODE == "full":
              annotations=_notes["immich_upload_file"])(immich_upload_file)
     mcp.tool(name="immich_upload_ticket",
              annotations=_notes["immich_upload_ticket"])(immich_upload_ticket)
+    mcp.tool(name="immich_download_ticket",
+             annotations=_notes["immich_download_ticket"])(immich_download_ticket)
     mcp.tool(name="immich_move_file",
              annotations=_notes["immich_move_file"])(immich_move_file)
     mcp.tool(name="immich_delete_file",
@@ -5405,8 +5560,8 @@ if MCP_MODE == "full":
 # --------------------------------------------------------------------------- transport
 
 
-# This server has /healthz, /mcp, and /upload/<ticket> for PUT and POST. Everything else is answered 404, and that
-# matters more than it looks.
+# This server has /healthz, /mcp, /upload/<ticket> for PUT and POST, and /download/<ticket>
+# for GET. Everything else is answered 404, and that matters more than it looks.
 #
 # A client registering this server first probes for an OAuth authorization server
 # at /.well-known/oauth-protected-resource and friends. Under the MCP auth spec a
@@ -5453,6 +5608,8 @@ class BearerAuth(BaseHTTPMiddleware):
         # The ticket in the path is the credential here, and the route checks it.
         if request.method in ("PUT", "POST") and _UPLOAD_PATH.fullmatch(path):
             return await call_next(request)
+        if request.method == "GET" and _DOWNLOAD_PATH.fullmatch(path):
+            return await call_next(request)
 
         # Not the MCP endpoint => nothing lives here. Say so, and say it before
         # the auth check, so a discovery probe never sees a 401.
@@ -5480,20 +5637,22 @@ async def _healthz(_request):
                          "build": BUILD_SHA, "mode": MCP_MODE})
 
 
-def _with_uploads(served: Any, private: bool) -> Any:
-    for path in ("/upload/{ticket}", MCP_PATH + "/upload/{ticket}"):
-        served.router.routes.append(Route(path, _upload_route(private), methods=["PUT", "POST"]))
+def _with_tickets(served: Any, private: bool) -> Any:
+    for under in ("", MCP_PATH):
+        served.router.routes += [
+            Route(under + "/upload/{ticket}", _upload_route(private), methods=["PUT", "POST"]),
+            Route(under + "/download/{ticket}", _download_route(private), methods=["GET"])]
     return served
 
 
-app = _with_uploads(mcp.streamable_http_app(), private=False)
+app = _with_tickets(mcp.streamable_http_app(), private=False)
 app.router.routes.append(Route("/healthz", _healthz))
 app.add_middleware(BearerAuth, digests={MAIN_PORT: _sha256(MCP_BEARER_TOKEN)}, allow_query=ALLOW_QUERY_TOKEN)
 
-# The private listener: /mcp and its own tickets' uploads, a token in the header and never in the URL.
+# The private listener: /mcp and what its own tickets open, a token in the header and never in the URL.
 private_app = None
 if CALLER_TOKENS:
-    private_app = _with_uploads(caller_mcp.streamable_http_app(), private=True)
+    private_app = _with_tickets(caller_mcp.streamable_http_app(), private=True)
     private_app.add_middleware(BearerAuth, digests={name: _digest(t) for name, t in CALLER_TOKENS.items()})
 
 
@@ -5507,7 +5666,7 @@ class RedactToken(logging.Filter):
     """
 
     _pat = re.compile(r"(token=)[^&\s\"']+")
-    _ticket = re.compile(r"(/upload/)[^/?\s\"']+")
+    _ticket = re.compile(r"(/(?:up|down)load/)[^/?\s\"']+")
     # Longest first, so a token that begins with another leaves no tail behind.
     _known = sorted([MCP_BEARER_TOKEN, *CALLER_TOKENS.values()], key=len, reverse=True)
 
