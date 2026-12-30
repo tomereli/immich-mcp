@@ -2,7 +2,8 @@
 """The photos door: what immich-mcp asks on the PC to find and fetch a photo that is in
 Google Photos or in iCloud.
 
-    python door/photos_door.py install    once: its Python, its key, and its task at logon
+    python door/photos_door.py install    once: its Python, its key, its task at logon, and
+                                          the nightly check of the search (ops/nightly_photos.py)
     python door/photos_door.py sign-in    a Chrome window to sign in to Google in
     python door/photos_door.py status     whether it answers
     python door/photos_door.py serve      what the task runs
@@ -45,6 +46,8 @@ ICLOUD_DIR = Path(os.environ.get("IMMICH_MCP_ICLOUD", "").strip()
                   or Path.home() / "Pictures" / "iCloud Photos" / "Photos")
 PORT = 3105
 TASK = "ImmichPhotosDoor"
+NIGHTLY_TASK = "ImmichPhotosNightly"
+NIGHTLY = Path(__file__).resolve().parents[1] / "ops" / "nightly_photos.py"
 BODY_MAX = 16_384
 BLOCK = 1 << 20
 
@@ -189,24 +192,40 @@ def sign_in() -> int:
     return 0
 
 
-def task_script(python: Path) -> str:
-    """PowerShell that registers the task and starts it: at his logon and as him, because
-    Chrome's cookies open only for the account they belong to."""
-    def literal(text: str) -> str:
-        return "'" + text.replace("'", "''") + "'"
+def _literal(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
 
+
+def nightly_script(python: Path) -> str:
+    """PowerShell that registers the nightly check, as him: `gh` is signed in for his account.
+    A night the PC sleeps through is made up when it wakes."""
     return "; ".join([
         "$ErrorActionPreference = 'Stop'",
         "$who = [Security.Principal.WindowsIdentity]::GetCurrent().Name",
         "$a = New-ScheduledTaskAction -Execute %s -Argument %s" % (
-            literal(str(python)), literal('"%s" serve' % Path(__file__).resolve())),
+            _literal(str(python)), _literal('"%s"' % NIGHTLY)),
+        "$t = New-ScheduledTaskTrigger -Daily -At '03:30'",
+        "$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit "
+        "(New-TimeSpan -Minutes 15) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries",
+        "Register-ScheduledTask -TaskName %s -Action $a -Trigger $t -Settings $s -User $who "
+        "-Force | Out-Null" % _literal(NIGHTLY_TASK)])
+
+
+def task_script(python: Path) -> str:
+    """PowerShell that registers the task and starts it: at his logon and as him, because
+    Chrome's cookies open only for the account they belong to."""
+    return "; ".join([
+        "$ErrorActionPreference = 'Stop'",
+        "$who = [Security.Principal.WindowsIdentity]::GetCurrent().Name",
+        "$a = New-ScheduledTaskAction -Execute %s -Argument %s" % (
+            _literal(str(python)), _literal('"%s" serve' % Path(__file__).resolve())),
         "$t = New-ScheduledTaskTrigger -AtLogOn -User $who",
         "$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 "
         "-RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries",
         "Register-ScheduledTask -TaskName %s -Action $a -Trigger $t -Settings $s -User $who "
-        "-Force | Out-Null" % literal(TASK),
-        "Stop-ScheduledTask -TaskName %s" % literal(TASK),
-        "Start-ScheduledTask -TaskName %s" % literal(TASK)])
+        "-Force | Out-Null" % _literal(TASK),
+        "Stop-ScheduledTask -TaskName %s" % _literal(TASK),
+        "Start-ScheduledTask -TaskName %s" % _literal(TASK)])
 
 
 def install() -> int:
@@ -217,8 +236,9 @@ def install() -> int:
                     str(Path(__file__).with_name("requirements.txt"))], check=True)
     if not _token():
         (HOME_DIR / "token").write_text(secrets.token_urlsafe(32), encoding="ascii")
-    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                    task_script(venv / "Scripts" / "pythonw.exe")], check=True)
+    for script in (task_script, nightly_script):
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                        script(venv / "Scripts" / "pythonw.exe")], check=True)
     print("Installed in %s. Next: sign-in, and a deploy, which gives the server the key." % HOME_DIR)
     return 0
 

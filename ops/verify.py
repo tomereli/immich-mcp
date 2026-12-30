@@ -23,6 +23,9 @@ Every check prints one line, `ok   <name>` or `FAIL <name>: <why>`:
   wrong token     cross-fire: a wrong token, and no token, are refused (401)
   caller token    every token in MCP_CALLER_TOKENS is refused here too (401):
                   it belongs to the private listener
+  duet            when MCP_DUET_TOKEN is set: it is admitted as ?token=, the form
+                  its connector uses on the public listener, which this port is
+  duet album      with that key immich_delete_album is an unknown tool
 
 and on the private listener, when MCP_CALLER_TOKENS is set:
 
@@ -43,7 +46,8 @@ port the container IMMICH_MCP_CONTAINER (immich_mcp_live) publishes. The
 token: IMMICH_MCP_BEARER_TOKEN, else that container's own MCP_BEARER_TOKEN.
 The caller tokens: IMMICH_MCP_CALLER_TOKENS, else its MCP_CALLER_TOKENS.
 The private listener: IMMICH_MCP_PRIVATE_URL, else where that container
-publishes MCP_PRIVATE_PORT.
+publishes MCP_PRIVATE_PORT. Duet's key: IMMICH_MCP_DUET_TOKEN, else the
+container's MCP_DUET_TOKEN.
 
 Exit codes: 0 every check green; 1 a check is red; 3 checks could not run (no
 token to ask with, docker cannot say where the server is, the private port is
@@ -59,6 +63,7 @@ import os
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -134,6 +139,14 @@ def caller_tokens(environ=None, inspect=None) -> dict[str, str]:
     return {name.strip(): token.strip() for name, _, token in pairs if token.strip()}
 
 
+def duet_token(environ=None, inspect=None) -> str:
+    environ = os.environ if environ is None else environ
+    token = environ.get("IMMICH_MCP_DUET_TOKEN")
+    if token is None:
+        token = container_info.env((inspect or _docker_inspect)(CONTAINER)).get("MCP_DUET_TOKEN", "")
+    return token.strip()
+
+
 def tokens_and_digests(callers: dict[str, str]) -> tuple[dict, dict]:
     """The callers whose token is here, and those with only its SHA-256."""
     digests = {name: t for name, t in callers.items() if t.startswith("sha256:")}
@@ -172,9 +185,10 @@ def _rpc_body(raw: bytes, kind: str) -> dict:
 
 
 class Server:
-    def __init__(self, base: str, token: str, http=_http):
+    def __init__(self, base: str, token: str | None, http=_http, query: str = ""):
         self.base = base.rstrip("/")
         self.token = token
+        self.query = query
         self.http = http
         self._id = 0
 
@@ -190,8 +204,8 @@ class Server:
                    "MCP-Protocol-Version": PROTOCOL}
         if token is not None:
             headers["Authorization"] = "Bearer " + token
-        return self.http("POST", self.base + "/mcp", json.dumps(message).encode("utf-8"),
-                         headers, timeout)
+        return self.http("POST", self.base + "/mcp" + self.query,
+                         json.dumps(message).encode("utf-8"), headers, timeout)
 
     def rpc(self, method: str, params: dict | None = None, timeout: float = TIMEOUT) -> dict:
         self._id += 1
@@ -267,21 +281,44 @@ def check_answers(server: Server, tokens: dict, want: int) -> str:
     return "; ".join(said)
 
 
+def _delete_album_unknown(server: Server) -> str:
+    """"" when this key finds no immich_delete_album. Called with no album, so a server
+    that has the tool deletes nothing."""
+    try:
+        result = server.rpc("tools/call", {"name": "immich_delete_album",
+                                           "arguments": {"album_id": ""}})
+        text = _first_text(result) if result.get("isError") else "the call went through"
+    except RuntimeError as exc:
+        text = str(exc)
+    except (OSError, ValueError) as exc:
+        text = "not answered: %s" % type(exc).__name__  # an error's text may hold the URL
+    return "" if "unknown tool" in text.lower() else text[:200]
+
+
+def as_duet(server: Server, token: str) -> Server:
+    """The same listener, asked as duet's connector asks: the key in the URL."""
+    return Server(server.base, None, http=server.http,
+                  query="?token=" + urllib.parse.quote(token, safe=""))
+
+
+def check_admitted(server: Server) -> str:
+    try:
+        server.rpc("tools/list")
+    except RuntimeError as exc:
+        return str(exc)[:200]
+    except (OSError, ValueError) as exc:
+        return "not answered: %s" % type(exc).__name__
+    return ""
+
+
 def check_not_offered(base: str, callers: dict[str, str], http) -> str:
     """"" when no caller finds immich_delete_album, a tool of the main port only.
     Called with no album, so a server that has the tool deletes nothing."""
     said = []
     for label, token in callers.items():
-        try:
-            result = Server(base, token, http=http).rpc(
-                "tools/call", {"name": "immich_delete_album", "arguments": {"album_id": ""}})
-            text = _first_text(result) if result.get("isError") else "the call went through"
-        except RuntimeError as exc:
-            text = str(exc)
-        except (OSError, ValueError) as exc:
-            text = "not answered: %s" % type(exc).__name__
-        if "unknown tool" not in text.lower():
-            said.append("%s: %s" % (label, text[:200]))
+        why = _delete_album_unknown(Server(base, token, http=http))
+        if why:
+            said.append("%s: %s" % (label, why))
     return "; ".join(said)
 
 
@@ -301,7 +338,7 @@ def ask_photos(server: Server) -> tuple[str, str]:
 
 
 def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = None,
-        private_url: str = "") -> int:
+        private_url: str = "", duet: str = "") -> int:
     failed = 0
     keyed = bool(callers)
     callers, digests = tokens_and_digests(callers or {})
@@ -351,6 +388,9 @@ def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = No
            check_answers(server, {"a wrong token": WRONG_TOKEN, "no token": None}, 401))
     if callers:
         report("caller token", check_answers(server, callers, 401))
+    if duet:
+        report("duet", check_admitted(as_duet(server, duet)))
+        report("duet album", _delete_album_unknown(as_duet(server, duet)))
     if keyed and private_url:
         private = Server(private_url, server.token, http=server.http)
         if callers:
@@ -394,7 +434,13 @@ def main(argv=None) -> int:
             private = private_url()
         except CannotRun as exc:
             print("private port not found: %s" % exc)
-    return run(Server(base, token), args.expect_sha, callers=callers, private_url=private)
+    try:
+        duet = duet_token()
+    except CannotRun as exc:
+        print("duet not asked: %s" % exc)
+        duet = ""
+    return run(Server(base, token), args.expect_sha, callers=callers, private_url=private,
+               duet=duet)
 
 
 if __name__ == "__main__":

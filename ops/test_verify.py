@@ -334,3 +334,39 @@ def test_a_container_with_no_token_means_the_gate_did_not_run():
             "HostConfig": {"PortBindings": {"3002/tcp": [{"HostPort": "3002"}]}}}
     with pytest.raises(verify.CannotRun):
         verify.where_and_how({}, inspect=lambda c: info)
+
+
+class FakePublic(FakeServer):
+    """The main listener with duet's key: in the URL, and a caller's tools."""
+
+    def __init__(self, admits=True, delete=None):
+        super().__init__()
+        self.admits = admits
+        self.delete = delete or {"isError": True, "content": [
+            {"type": "text", "text": "Unknown tool: immich_delete_album"}]}
+
+    def __call__(self, method, url, body=None, headers=None, timeout=None):
+        if not url.endswith("?token=duet-key"):
+            return super().__call__(method, url, body, headers, timeout)
+        assert "Authorization" not in headers
+        if not self.admits:
+            return 401, b"{}", "application/json"
+        message = json.loads(body)
+        result = self.delete if message["method"] == "tools/call" else {"tools": []}
+        return 200, json.dumps({"jsonrpc": "2.0", "id": message["id"],
+                                "result": result}).encode(), "application/json"
+
+
+@pytest.mark.parametrize("fake, red", [
+    (FakePublic(), None),
+    (FakePublic(admits=False), "duet"),
+    (FakePublic(delete={"isError": False, "content": []}), "duet album"),
+])
+def test_duet_is_admitted_and_is_offered_no_album_delete(fake, red):
+    lines = []
+    code = verify.run(verify.Server(MAIN, TOKEN, http=fake), SHA, lines.append, duet="duet-key")
+    assert "duet-key" not in "\n".join(lines)
+    if red:
+        assert code == 1 and any(l.startswith("FAIL %s: " % red) for l in lines), lines
+    else:
+        assert code == 0 and "ok   duet" in lines and "ok   duet album" in lines, lines

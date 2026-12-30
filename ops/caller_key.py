@@ -4,6 +4,7 @@
     python ops/caller_key.py status
     python ops/caller_key.py add NAME --sha256 HEX
     python ops/caller_key.py revoke NAME
+    python ops/caller_key.py duet-file FILE
 
 `add` takes the SHA-256 of a token the caller made and keeps, so the token never
 travels. `add` and `revoke` change MCP_CALLER_TOKENS in the .env of the running
@@ -15,6 +16,11 @@ The private port is published on 127.0.0.1:PRIVATE_PORT by an override file
 files, so ops/autodeploy.py keeps it on every later deploy. While anyone has a
 key there is one more, `verify`, made here and used by ops/verify.py alone; it
 goes when the last caller goes.
+
+`duet-file` is for Claude Duet, whose claude.ai connector is a URL with the key in
+it. It writes that URL, on the public route to the main listener, to a new file
+outside the repository. A key that is not in the .env yet is made and added there
+as MCP_DUET_TOKEN; the next ops/autodeploy.py gives it to the container.
 
 No token is printed, and neither is any other line of the .env.
 """
@@ -28,6 +34,7 @@ import secrets
 import shutil
 import socket
 import sys
+import urllib.parse
 from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -194,8 +201,9 @@ def status(svc: dict, env_file: Path, say=print) -> None:
 
 def change(repo: Path, svc: dict, env_file: Path, verb: str, name: str, digest: str = "",
            say=print) -> None:
-    if not _NAME.fullmatch(name) or name == VERIFIER:
-        raise Refused("not a caller's name: small letters, digits and -, and not %r" % VERIFIER)
+    if not _NAME.fullmatch(name) or name in (VERIFIER, "duet"):
+        raise Refused("not a caller's name: small letters, digits and -, and not %r or 'duet'"
+                      % VERIFIER)
     old = env_file.read_bytes()
     callers = read_callers(old.decode("utf-8"))
     if verb == "add":
@@ -225,6 +233,47 @@ def change(repo: Path, svc: dict, env_file: Path, verb: str, name: str, digest: 
         verb, name, ", ".join(c for c in callers if c != VERIFIER) or "none", said))
 
 
+def public_mcp_url(svc: dict) -> str:
+    """The address of /mcp on the main listener as the internet reaches it, or ""."""
+    port = autodeploy._port_of(svc["url"])
+    for what in ("serve", "funnel"):
+        for address, public, proxy in autodeploy._routes(autodeploy._tailscale(what)):
+            leads = urllib.parse.urlsplit(proxy)
+            path = leads.path.rstrip("/")
+            if (public and leads.hostname in ("127.0.0.1", "localhost")
+                    and autodeploy._port_of(proxy) == port and path in ("", "/mcp")):
+                return address if path else address + "/mcp"
+    return ""
+
+
+def duet_file(svc: dict, env_file: Path, to: Path, say=print) -> None:
+    if autodeploy.REPO_ROOT.resolve() in to.resolve().parents:
+        raise Refused("not inside the repository: the file holds a key")
+    if to.exists():
+        raise Refused("that file is there already; name a new one")
+    url = public_mcp_url(svc)
+    if not url:
+        raise Refused("Tailscale has no public route to the main listener")
+    text = env_file.read_bytes().decode("utf-8")
+    key = autodeploy.duet_key(text)
+    if not key:
+        key = secrets.token_urlsafe(32)
+        end = "\r\n" if "\r\n" in text else "\n"
+        kept = [line for line in text.splitlines(keepends=True)
+                if not autodeploy.DUET_LINE.match(line)]
+        if kept and not kept[-1].endswith(("\n", "\r")):
+            kept[-1] += end
+        kept.append("%s=%s%s" % (autodeploy.DUET_SETTING, key, end))
+        _write(env_file, "".join(kept).encode("utf-8"))
+    try:
+        with to.open("x", encoding="utf-8") as fh:
+            fh.write("%s?token=%s\n" % (url, urllib.parse.quote(key, safe="")))
+    except OSError as exc:
+        raise Refused("the file was not written: %s" % type(exc).__name__)
+    say("the connector's URL is in %s. Next: python ops/autodeploy.py, then paste it into "
+        "claude.ai and delete the file" % to)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     verbs = parser.add_subparsers(dest="verb", required=True)
@@ -233,6 +282,7 @@ def main(argv=None) -> int:
     add.add_argument("name")
     add.add_argument("--sha256", required=True, help="of the token the caller keeps")
     verbs.add_parser("revoke").add_argument("name")
+    verbs.add_parser("duet-file").add_argument("file", type=Path)
     args = parser.parse_args(argv)
 
     lock = ""
@@ -247,6 +297,9 @@ def main(argv=None) -> int:
         lock = deploy_lock.try_take(autodeploy.DEPLOY_LOCK, "immich-mcp's caller key")
         if not lock:
             raise Refused("a deploy is running; try again when it is done")
+        if args.verb == "duet-file":
+            duet_file(svc, env_file, args.file)
+            return 0
         change(autodeploy.REPO_ROOT, svc, env_file, args.verb, args.name,
                getattr(args, "sha256", ""))
         return 0

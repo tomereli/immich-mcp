@@ -22,6 +22,8 @@
       # README. Empty: no second listener.
       MCP_CALLER_TOKENS: ${MCP_CALLER_TOKENS:-}
       MCP_PRIVATE_PORT: 3001
+      # Claude Duet's key, good on the main port as ?token= - see the README.
+      MCP_DUET_TOKEN: ${MCP_DUET_TOKEN:-}
       # Video transcripts. The model (~1.6 GB) is downloaded once into the volume
       # below and held in memory only while it is being used.
       TRANSCRIBE_CACHE_DIR: /models

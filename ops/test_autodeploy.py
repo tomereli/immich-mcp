@@ -265,7 +265,7 @@ def test_the_service_is_read_off_the_container(machine):
     assert svc == {"container": "immich_mcp_live", "project": "immich-mcp-live",
                    "service": "immich-mcp-live", "files": [r"C:\live\docker-compose.yml"],
                    "workdir": r"C:\live", "image": IMAGE, "image_id": "sha256:running",
-                   "url": "http://127.0.0.1:3002", "private": "", "door": ""}
+                   "url": "http://127.0.0.1:3002", "private": "", "door": "", "duet": ""}
 
 
 def _compose_files(call: list[str]) -> list[str]:
@@ -498,3 +498,22 @@ def test_the_deploy_sets_the_address_and_never_says_it(machine, tmp_path, monkey
     assert "secret-path" not in json.dumps(out) + "".join(logged)
     record = tmp_path / "ops" / "deployed.json"
     assert not record.exists() or "secret-path" not in record.read_text(encoding="utf-8")
+
+
+def test_duets_key_is_passed_by_name_and_reaches_a_build_that_is_live(machine, tmp_path):
+    machine.running = machine.images[IMAGE + ":latest"] = NEW
+    (tmp_path / ".env").write_text("MCP_DUET_TOKEN=duet-secret\n", encoding="utf-8")
+    labels = machine.inspect[0]["Config"]["Labels"]
+    labels["com.docker.compose.project.working_dir"] = str(tmp_path)
+
+    code, out = _deploy(tmp_path)
+
+    assert code == 0 and out["verified"], out
+    said = autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert 'MCP_DUET_TOKEN: "${MCP_DUET_TOKEN:-}"' in said
+    assert "duet-secret" not in said + json.dumps(out)
+
+    machine.inspect[0]["Config"]["Env"] = ["MCP_DUET_TOKEN=duet-secret"]
+    machine.calls.clear()
+    code, out = _deploy(tmp_path)
+    assert code == 0 and out["summary"] == "already live"

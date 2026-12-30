@@ -12,7 +12,8 @@ tools. An Immich asset goes to Immich's trash at most. The one thing deleted for
 file in a folder FILE_ROOTS names, or one an upload put in ICLOUD_DIR, by immich_delete_file.
 
 MCP_CALLER_TOKENS gives other callers a key each, on a second listener of their own
-(MCP_PRIVATE_PORT) with fewer tools and smaller renditions.
+(MCP_PRIVATE_PORT) with fewer tools and smaller renditions. MCP_DUET_TOKEN is the key of one
+more caller, duet, served the same on the main listener, the public one.
 
 Transport is streamable HTTP with stateless JSON responses, because the intended
 client is a hosted assistant that only connects to remote URL-based MCP servers.
@@ -205,6 +206,29 @@ CALLER_TOKENS = _caller_tokens(os.environ.get("MCP_CALLER_TOKENS", ""))
 PRIVATE_PORT = (_private_port(os.environ.get("MCP_PRIVATE_PORT", "").strip())
                 if CALLER_TOKENS else None)
 
+# Claude Duet's key. A caller's, but it comes in through the public listener, and as ?token=:
+# claude.ai's connector form has no field for a header.
+DUET = "duet"
+
+
+def _duet_token(token: str) -> str:
+    if not token:
+        return ""
+    if not re.fullmatch(r"[!-~]+", token) or token.startswith("sha256:"):
+        raise SystemExit("MCP_DUET_TOKEN must be the token itself, of letters and digits.")
+    if token == MCP_BEARER_TOKEN:
+        raise SystemExit("MCP_DUET_TOKEN is MCP_BEARER_TOKEN, which opens every tool. Give duet "
+                         "a token of its own.")
+    if _sha256(token) in map(_digest, CALLER_TOKENS.values()):
+        raise SystemExit("MCP_DUET_TOKEN is another caller's token, so neither could be revoked "
+                         "alone.")
+    return token
+
+
+if DUET in CALLER_TOKENS:
+    raise SystemExit("MCP_CALLER_TOKENS names duet, whose key is MCP_DUET_TOKEN.")
+DUET_TOKEN = _duet_token(os.environ.get("MCP_DUET_TOKEN", "").strip())
+
 # Endpoint at /mcp to match the convention every other MCP server uses, so the same
 # probe scripts and connector config work against either implementation.
 #
@@ -223,7 +247,23 @@ MCP_PATH = "/mcp"
 _TRANSPORT = {"stateless_http": True, "json_response": True,
               "streamable_http_path": MCP_PATH, "transport_security": _security}
 
-mcp = FastMCP("immich_mcp", **_TRANSPORT)
+
+
+class MainMCP(FastMCP):
+    """The server behind the main listener. A call with duet's key is served by caller_mcp."""
+
+    async def list_tools(self) -> Any:
+        if _caller_name.get() == DUET:
+            return await caller_mcp.list_tools()
+        return await super().list_tools()
+
+    async def call_tool(self, name: str, arguments: Dict[str, Any]) -> Any:
+        if _caller_name.get() == DUET:
+            return await caller_mcp.call_tool(name, arguments)
+        return await super().call_tool(name, arguments)
+
+
+mcp = MainMCP("immich_mcp", **_TRANSPORT)
 
 # The most a caller token gets: the long edge of an image, and the p of a clip.
 # immich_get_original and immich_download_ticket are the ways past them.
@@ -238,6 +278,11 @@ _caller_name: contextvars.ContextVar[str] = contextvars.ContextVar("caller_name"
 def _capped(asked: int, most: int) -> int:
     """`asked`, held to `most` when the call came in with a caller token."""
     return min(asked, most) if _for_a_caller.get() else asked
+
+
+def _on_private() -> bool:
+    """Whether a ticket is for the private listener: every caller but duet calls there."""
+    return _for_a_caller.get() and _caller_name.get() != DUET
 
 # --------------------------------------------------------------------------- helpers
 
@@ -3669,7 +3714,7 @@ async def immich_catalog_todo(
 # that can reach it: an agent acting on a misheard "clean that up" should cost a click
 # to undo, not a photograph. Emptying the trash is done in Immich's own UI, by a human.
 
-# What a caller token (MCP_CALLER_TOKENS) reaches on the private listener, whatever
+# What a caller token (MCP_CALLER_TOKENS, and duet's) reaches, whatever
 # MCP_MODE says: every read tool registered above, held to the caller's caps, and what is
 # registered on `caller_mcp` below: the tools that add, the page to pick photos on and the
 # pick itself, the files under FILE_ROOTS, and the move to Immich's trash. A tool
@@ -4246,7 +4291,7 @@ async def immich_upload_ticket(
         str: JSON {"upload_url": str, "expires_at": str, "command": str} or an error string.
     """
     try:
-        private = _for_a_caller.get()
+        private = _on_private()
         base = UPLOAD_PRIVATE_URL if private else UPLOAD_URL
         if not base:
             raise folders.Refused(
@@ -4401,7 +4446,7 @@ async def immich_download_ticket(
              "type": str, "command": str} or an error string.
     """
     try:
-        private = _for_a_caller.get()
+        private = _on_private()
         base = _download_base(private)
         meta = await _asset_named(asset_id, filename)
         # One byte: proof that the key may read the file, and its size.
@@ -5577,7 +5622,8 @@ if MCP_MODE == "full":
 # --------------------------------------------------------------------------- photos elsewhere
 # A photo that is not in Immich yet: found where it is, and only the chosen ones brought.
 # The searching and the downloading are done on the PC by the photos door, which holds a
-# signed-in Google session and the iCloud folder. So both tools are the main port's alone.
+# signed-in Google session and the iCloud folder. Every caller gets these two tools and
+# nothing else of that session: no address, page or cookie passes through them.
 
 PHOTOS_MAX = 40
 PHOTOS_WAIT_SECONDS = 200.0  # under the client's 230 s timeout
@@ -5873,15 +5919,15 @@ async def photos_bring(
         return _error(exc)
 
 
+_FIND_NOTES = {"title": "Find photos in Google Photos or iCloud", "readOnlyHint": True,
+               "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+_BRING_NOTES = {"title": "Bring chosen photos into Immich", "readOnlyHint": False,
+                "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}
+caller_mcp.tool(name="photos_find", annotations=_FIND_NOTES)(photos_find)
+caller_mcp.tool(name="photos_bring", annotations=_BRING_NOTES)(photos_bring)
 if MCP_MODE == "full":
-    mcp.tool(name="photos_find",
-             annotations={"title": "Find photos in Google Photos or iCloud", "readOnlyHint": True,
-                          "destructiveHint": False, "idempotentHint": True,
-                          "openWorldHint": True})(photos_find)
-    mcp.tool(name="photos_bring",
-             annotations={"title": "Bring chosen photos into Immich", "readOnlyHint": False,
-                          "destructiveHint": False, "idempotentHint": True,
-                          "openWorldHint": True})(photos_bring)
+    mcp.tool(name="photos_find", annotations=_FIND_NOTES)(photos_find)
+    mcp.tool(name="photos_bring", annotations=_BRING_NOTES)(photos_bring)
 
 
 # --------------------------------------------------------------------------- health
@@ -5947,12 +5993,13 @@ def _whose(given: str, digests: Dict[str, str]) -> Optional[str]:
 class BearerAuth(BaseHTTPMiddleware):
     """The tunnel URL is guessable in principle; this makes knowing it insufficient.
 
-    Each listener takes its own tokens, {name: SHA-256}, and no other's."""
+    Each listener takes its own tokens, {name: SHA-256}, and no other's. `in_url` names
+    those of them that are also good as ?token=."""
 
-    def __init__(self, app, digests: Dict[str, str], allow_query: bool = False):
+    def __init__(self, app, digests: Dict[str, str], in_url: tuple = ()):
         super().__init__(app)
         self.digests = digests
-        self.allow_query = allow_query
+        self.in_url = {name: digests[name] for name in in_url}
 
     async def dispatch(self, request, call_next):
         path = request.url.path
@@ -5973,11 +6020,10 @@ class BearerAuth(BaseHTTPMiddleware):
         header = request.headers.get("authorization", "")
         whose = _whose(header[7:], self.digests) if header.startswith("Bearer ") else None
 
-        # Fallback for clients that cannot attach a custom header. Off by default:
-        # tokens in query strings leak into proxy and server logs, so only enable
-        # this if the connector UI leaves no other option.
-        if whose is None and self.allow_query:
-            whose = _whose(request.query_params.get("token", ""), self.digests)
+        # For clients that cannot attach a custom header. Tokens in query strings leak
+        # into proxy and server logs, so only the keys named in `in_url` open this way.
+        if whose is None and self.in_url:
+            whose = _whose(request.query_params.get("token", ""), self.in_url)
 
         if whose is not None:
             _caller_name.set(whose)  # this request's own context
@@ -6002,7 +6048,11 @@ def _with_tickets(served: Any, private: bool) -> Any:
 
 app = _with_tickets(mcp.streamable_http_app(), private=False)
 app.router.routes.append(Route("/healthz", _healthz))
-app.add_middleware(BearerAuth, digests={MAIN_PORT: _sha256(MCP_BEARER_TOKEN)}, allow_query=ALLOW_QUERY_TOKEN)
+app.add_middleware(
+    BearerAuth,
+    digests={MAIN_PORT: _sha256(MCP_BEARER_TOKEN),
+             **({DUET: _sha256(DUET_TOKEN)} if DUET_TOKEN else {})},
+    in_url=((MAIN_PORT,) if ALLOW_QUERY_TOKEN else ()) + ((DUET,) if DUET_TOKEN else ()))
 app.add_middleware(access.AccessRecord, access=ACCESS)  # last, so it is outside the gate
 
 # The private listener: /mcp and what its own tickets open, a token in the header and never in the URL.
@@ -6025,7 +6075,8 @@ class RedactToken(logging.Filter):
     _pat = re.compile(r"(token=)[^&\s\"']+")
     _ticket = re.compile(r"(/(?:up|down)load/)[^/?\s\"']+")
     # Longest first, so a token that begins with another leaves no tail behind.
-    _known = sorted([MCP_BEARER_TOKEN, *CALLER_TOKENS.values()], key=len, reverse=True)
+    _known = sorted(filter(None, [MCP_BEARER_TOKEN, DUET_TOKEN, *CALLER_TOKENS.values()]),
+                    key=len, reverse=True)
 
     def _clean(self, text: str) -> str:
         text = self._ticket.sub(r"\1[REDACTED]", self._pat.sub(r"\1[REDACTED]", text))
