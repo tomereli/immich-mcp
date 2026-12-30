@@ -23,8 +23,10 @@ ops/compose-limits.yml, that holds the service to LIMITS (4 cores, 4 GB, no
 swap) and gives it two folders of this machine to read and write (MOUNTS): Videos
 and iCloud Photos, whatever the compose file it came from says. It also gives it
 the addresses Tailscale leads to its two listeners (UPLOAD_ROUTES), for files sent
-from other machines. An address is a secret: it is in that override and in no
-output, record or log.
+from other machines, and where the photos door of this machine answers, with its
+key (door/photos_door.py, restarted on every deploy where it is installed). An
+address and that key are secrets: they are in that override and in no output,
+record or log.
 
 **The suite ran on GitHub's hosted runner** (this repository is public, so
 nobody's pull request runs on the PC). This reads the `suite` check on the
@@ -93,6 +95,10 @@ MOUNTS = {
 }
 # Where the server reads the address of each listener, and which svc key has its port.
 UPLOAD_ROUTES = {"UPLOAD_URL": "url", "UPLOAD_PRIVATE_URL": "private"}
+# The photos door (door/photos_door.py) of this machine, as a container reaches it.
+DOOR_HOME = Path(os.environ.get("PHOTOS_DOOR_HOME", "").strip() or Path.home() / ".immich-photos-door")
+DOOR_URL = "http://host.docker.internal:3105"
+DOOR_TASK = "ImmichPhotosDoor"
 LIMITS_FILE = REPO_ROOT / "ops" / "compose-limits.yml"
 
 BUILD_TIMEOUT = 1800.0
@@ -226,6 +232,25 @@ def upload_urls(svc: dict) -> dict:
     return found
 
 
+def door_settings() -> dict:
+    """Where the container finds the photos door of this machine, and its key; {} when
+    door/photos_door.py was never installed here."""
+    try:
+        token = (DOOR_HOME / "token").read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        return {}
+    return {"PHOTOS_DOOR_URL": DOOR_URL, "PHOTOS_DOOR_TOKEN": token} if token else {}
+
+
+def restart_door() -> str:
+    """Have the photos door run the code of this checkout. Never a reason to fail a deploy."""
+    if not door_settings():
+        return "not installed"
+    _run(["schtasks", "/End", "/TN", DOOR_TASK], timeout=60)
+    started = _run(["schtasks", "/Run", "/TN", DOOR_TASK], timeout=60)
+    return "restarted" if started.returncode == 0 else "its task did not start"
+
+
 def mounts_here() -> dict:
     return {k: v for k, v in MOUNTS.items() if Path(v[0]).is_dir()}
 
@@ -262,8 +287,8 @@ def compose_up(svc: dict, mounts: bool = True) -> subprocess.CompletedProcess:
     args = ["docker", "compose", "-p", svc["project"], "--project-directory", svc["workdir"]]
     # Windows paths in the labels, whatever this runs on: split on \ and / both
     files = [f for f in svc["files"] if PureWindowsPath(f).name != LIMITS_FILE.name]
-    files.append(str(write_limits(svc["service"], mounts=mounts,
-                                  urls=svc["upload"] if "upload" in svc else upload_urls(svc))))
+    urls = svc["upload"] if "upload" in svc else upload_urls(svc)
+    files.append(str(write_limits(svc["service"], mounts=mounts, urls={**urls, **door_settings()})))
     for f in files:
         args += ["-f", f]
     args += ["up", "-d", "--no-deps", "--no-build", "--force-recreate", svc["service"]]
@@ -306,7 +331,8 @@ def wait_for(svc: dict, sha: str, timeout: float | None = None) -> bool:
 def verify(repo: Path, svc: dict, sha: str, checks: Path | None = None) -> dict:
     out = _run([sys.executable, str((checks or repo) / "ops" / "verify.py"), "--expect-sha", sha],
                cwd=checks or repo, timeout=VERIFY_TIMEOUT,
-               env={"IMMICH_MCP_URL": svc["url"], "IMMICH_MCP_CONTAINER": svc["container"]})
+               env={"IMMICH_MCP_URL": svc["url"], "IMMICH_MCP_CONTAINER": svc["container"],
+                    "IMMICH_MCP_ASK_PHOTOS": "0"})
     lines = (out.stdout or "").splitlines()
     passed = sum(1 for line in lines if line.startswith("ok "))
     failed = [line[len("FAIL"):].strip() for line in lines if line.startswith("FAIL ")]
@@ -510,6 +536,8 @@ def _with_the_build(repo: Path, svc: dict, sha: str, before: dict, out: dict,
                      else "no Tailscale route to this listener, so it takes no upload from outside"
                      for setting in UPLOAD_ROUTES}
     log("upload addresses: %s" % json.dumps(out["upload"]))
+    out["photos_door"] = restart_door()
+    log("photos door: %s" % out["photos_door"])
     up = compose_up(svc)
     if up.returncode != 0 or not wait_for(svc, sha):
         out["summary"] = ("the new container did not start" if up.returncode

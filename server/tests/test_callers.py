@@ -32,7 +32,8 @@ ADDED = {"immich_create_album", "immich_add_to_album", "immich_tag_assets",
          "cleanup_media", "immich_upload_ticket", "immich_download_ticket"}
 REFUSED = {"immich_upload_image", "immich_restore_assets",
            "immich_update_album", "immich_delete_album", "immich_remove_from_album",
-           "immich_sync_google_album", "immich_sync_status", "immich_catalog_write"}
+           "immich_sync_google_album", "immich_sync_status", "immich_catalog_write",
+           "photos_find", "photos_bring"}  # they reach a signed-in Google session
 MAIN_ONLY = {"immich_health"}  # reads, and says who calls: not a caller's to know
 SECOND = "22222222-2222-3333-4444-555555555555"
 TAG = "33333333-2222-4333-8444-555555555555"

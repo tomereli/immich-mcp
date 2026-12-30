@@ -46,6 +46,10 @@
       # (immich_download_ticket) use the same address with /download.
       # UPLOAD_URL: https://my-machine.my-tailnet.ts.net/immichmcp/upload
       # UPLOAD_PRIVATE_URL:
+      # The photos door on this machine (door/photos_door.py), for photos_find and
+      # photos_bring, and its key: the file `token` in ~/.immich-photos-door.
+      # PHOTOS_DOOR_URL: http://host.docker.internal:3105
+      # PHOTOS_DOOR_TOKEN: ${PHOTOS_DOOR_TOKEN:-}
       IMMICH_WEB_URL: ${IMMICH_WEB_URL:-}
       # immich_sync_google_album remembers the albums it synced here, on the
       # /models volume, so a call without a url can re-sync them all.

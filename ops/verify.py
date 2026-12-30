@@ -14,6 +14,12 @@ Every check prints one line, `ok   <name>` or `FAIL <name>: <why>`:
                   registers in the mode it reports (ops/tree_tools.py)
   read            one read call - immich_list_albums - answers from the real
                   library: no error, JSON with a list of albums
+  google photos   in full mode, a known search (photos_find) returns a hit with a
+                  capture time, so a change of Google's page is seen the same
+                  night. A sign-in or a set-up that waits for a person is said
+                  and is not red. IMMICH_MCP_ASK_PHOTOS=0 leaves the check out:
+                  a deploy does, because an older build would read Google's
+                  page no better
   wrong token     cross-fire: a wrong token, and no token, are refused (401)
   caller token    every token in MCP_CALLER_TOKENS is refused here too (401):
                   it belongs to the private listener
@@ -64,6 +70,12 @@ CONTAINER = os.environ.get("IMMICH_MCP_CONTAINER", "immich_mcp_live")
 TIMEOUT = 60.0
 # The library call goes to Immich and back; a cold Immich is slow.
 READ_TIMEOUT = 120.0
+# A search in Google Photos opens a browser and may scroll.
+PHOTOS_TIMEOUT = 200.0
+# A search that has results for as long as his library does.
+PHOTOS_QUERY = os.environ.get("IMMICH_MCP_PHOTOS_QUERY", "").strip() or "December 2025"
+# How the tool's answer begins when what is missing is for a person to do.
+FOR_A_PERSON = ("Google sign-in is needed", "The photos door is not set up")
 BUSY = 3
 PROTOCOL = "2025-06-18"
 WRONG_TOKEN = "verify-wrong-token-0000"
@@ -273,6 +285,21 @@ def check_not_offered(base: str, callers: dict[str, str], http) -> str:
     return "; ".join(said)
 
 
+def ask_photos(server: Server) -> tuple[str, str]:
+    """(why it is red, why it was not asked) of one known search in Google Photos."""
+    text = _first_text(server.rpc("tools/call", {"name": "photos_find", "arguments": {
+        "source": "google", "query": PHOTOS_QUERY, "max": 1}}, timeout=PHOTOS_TIMEOUT))
+    if text.startswith(FOR_A_PERSON):
+        return "", text[:200]
+    try:
+        hits = json.loads(text)["hits"]
+    except (ValueError, KeyError, TypeError):
+        return text[:200] or "no answer", ""
+    if not any(hit.get("taken_at") for hit in hits):
+        return "%r found nothing with a capture time" % PHOTOS_QUERY, ""
+    return "", ""
+
+
 def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = None,
         private_url: str = "") -> int:
     failed = 0
@@ -309,6 +336,16 @@ def run(server: Server, sha: str, say=print, callers: dict[str, str] | None = No
         report("read", check_read(result))
     except (OSError, ValueError, RuntimeError) as exc:
         report("read", str(exc)[:300])
+
+    if mode == "full" and os.environ.get("IMMICH_MCP_ASK_PHOTOS", "1") != "0":
+        try:
+            why, not_asked = ask_photos(server)
+        except (OSError, ValueError, RuntimeError) as exc:
+            why, not_asked = str(exc)[:300], ""
+        if not_asked:
+            say("google photos not asked: %s" % not_asked)
+        else:
+            report("google photos", why)
 
     report("wrong token",
            check_answers(server, {"a wrong token": WRONG_TOKEN, "no token": None}, 401))

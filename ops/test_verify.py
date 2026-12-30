@@ -18,8 +18,8 @@ TOKEN = "right-token"
 
 class FakeServer:
     def __init__(self, build=SHA, mode="read", tools=None, read_text=None, read_error=False,
-                 accept_any_token=False, sse=False):
-        self.build, self.mode, self.sse = build, mode, sse
+                 accept_any_token=False, sse=False, photos=""):
+        self.build, self.mode, self.sse, self.photos = build, mode, sse, photos
         self.tools = tree_tools.expected(mode) if tools is None else tools
         self.read_text = read_text if read_text is not None else json.dumps(
             {"count": 1, "albums": [{"name": "Birthday"}]})
@@ -40,6 +40,10 @@ class FakeServer:
             result = {"protocolVersion": verify.PROTOCOL}
         elif message["method"] == "tools/list":
             result = {"tools": [{"name": n} for n in sorted(self.tools)]}
+        elif message["method"] == "tools/call" and message["params"]["name"] == "photos_find":
+            assert message["params"]["arguments"] == {"source": "google", "max": 1,
+                                                      "query": verify.PHOTOS_QUERY}
+            result = {"content": [{"type": "text", "text": self.photos}]}
         elif message["method"] == "tools/call":
             assert message["params"]["name"] == "immich_list_albums"
             result = {"content": [{"type": "text", "text": self.read_text}],
@@ -71,6 +75,34 @@ def test_full_mode_needs_every_write_tool_too():
     code, lines = _run(FakeServer(mode="full", tools=tree_tools.expected("read")))
     assert code == 1
     assert any(l.startswith("FAIL tools/list") and "immich_upload_image" in l for l in lines)
+
+
+HIT = {"n": 1, "id": "x", "taken_at": "2026-12-18T19:30:00+02:00", "type": "photo"}
+
+
+def test_a_known_search_in_google_photos_must_find_something_with_a_time():
+    code, lines = _run(FakeServer(mode="full", photos=json.dumps({"hits": [HIT], "more": True})))
+    assert code == 0 and "ok   google photos" in lines, lines
+    for broken in (json.dumps({"hits": [], "more": False}), json.dumps({"hits": [{**HIT, "taken_at": None}]}),
+                   "Google Photos' page has changed: there are results, and this server can no longer "
+                   "read them.", "The photos door is not running on the PC."):
+        code, lines = _run(FakeServer(mode="full", photos=broken))
+        assert code == 1 and any(l.startswith("FAIL google photos: ") for l in lines), broken
+
+
+@pytest.mark.parametrize("said", ["Google sign-in is needed in the photos browser on the PC",
+                                  "The photos door is not set up on the PC: see the README."])
+def test_what_only_a_person_can_do_is_said_and_is_not_red(said):
+    code, lines = _run(FakeServer(mode="full", photos=said))
+    assert code == 0
+    assert "google photos not asked: " + said in lines
+
+
+def test_a_deploy_does_not_ask_google(monkeypatch):
+    """Google's page changing is no reason to put the build before this one back."""
+    monkeypatch.setenv("IMMICH_MCP_ASK_PHOTOS", "0")
+    code, lines = _run(FakeServer(mode="full", photos="broken"))
+    assert code == 0 and not any("google photos" in l and l.startswith("FAIL") for l in lines)
 
 
 def test_another_build_is_red():

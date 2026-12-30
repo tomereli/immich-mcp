@@ -81,7 +81,11 @@ class Machine:
             return self.done(args)
         if "tailscale" in args[0]:
             return self.done(args, code=127, err="not found")
+        if args[0] == "schtasks":
+            return self.done(args)
         if args[1].endswith("verify.py"):
+            # A change of Google's page must not put the old build back.
+            assert env["IMMICH_MCP_ASK_PHOTOS"] == "0"
             code = self.verify_codes.pop(0) if self.verify_codes else 0
             out = {0: "ok   healthz\nok   build\n", 1: "ok   healthz\nFAIL build: running x\n",
                    3: "did not run: no bearer token\n"}[code]
@@ -95,6 +99,7 @@ def machine(monkeypatch, tmp_path):
     monkeypatch.setattr(autodeploy, "_run", m.run)
     monkeypatch.setattr(autodeploy, "DEPLOY_LOCK", tmp_path / "deploy.lock")
     monkeypatch.setattr(autodeploy, "LIMITS_FILE", tmp_path / "compose-limits.yml")
+    monkeypatch.setattr(autodeploy, "DOOR_HOME", tmp_path / "door")
     monkeypatch.setattr(autodeploy, "live_build",
                         lambda svc: {} if m.running == "never" else {"sha": m.running})
     monkeypatch.setattr(autodeploy.time, "sleep", lambda s: None)
@@ -380,6 +385,28 @@ def test_a_mount_docker_refuses_does_not_stop_the_way_back(machine, tmp_path, mo
     code, out = autodeploy.deploy(tmp_path, "test", log=lambda s: None)
     assert code == 1 and "did not start" in out["summary"]
     assert machine.running == OLD and out["live"] == OLD
+
+
+# --------------------------------------------------------------- the photos door
+
+def test_the_photos_door_is_restarted_and_its_key_reaches_the_container_only(machine, tmp_path):
+    (tmp_path / "door").mkdir()
+    (tmp_path / "door" / "token").write_text("door-secret\n", encoding="ascii")
+    code, out = _deploy(tmp_path)
+    assert code == 0, out
+    said = autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert 'PHOTOS_DOOR_TOKEN: "door-secret"' in said
+    assert 'PHOTOS_DOOR_URL: "http://host.docker.internal:3105"' in said
+    assert "door-secret" not in json.dumps(out)
+    assert out["photos_door"] == "restarted"
+    assert [c[1] for c in machine.calls if c[0] == "schtasks"] == ["/End", "/Run"]
+
+
+def test_without_a_photos_door_the_deploy_goes_on(machine, tmp_path):
+    code, out = _deploy(tmp_path)
+    assert code == 0 and out["photos_door"] == "not installed"
+    assert "PHOTOS_DOOR" not in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert not [c for c in machine.calls if c[0] == "schtasks"]
 
 
 # ------------------------------------------------------------ the upload addresses

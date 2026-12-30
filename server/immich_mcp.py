@@ -20,6 +20,7 @@ client is a hosted assistant that only connects to remote URL-based MCP servers.
 
 import asyncio
 import base64
+import contextlib
 import contextvars
 import copy
 import difflib
@@ -30,17 +31,20 @@ import io
 import json
 import logging
 import math
+import mimetypes
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import anyio
 import httpx
@@ -121,6 +125,11 @@ ACCESS = access.Access(os.environ.get("ACCESS_DIR", "").strip() or "/models/acce
 # /upload. Empty: that listener gives no tickets.
 UPLOAD_URL = os.environ.get("UPLOAD_URL", "").strip().rstrip("/")
 UPLOAD_PRIVATE_URL = os.environ.get("UPLOAD_PRIVATE_URL", "").strip().rstrip("/")
+
+# The photos door (door/photos_door.py), which runs on the PC beside this container: where it
+# answers and its key. ops/autodeploy.py sets both. Empty: photos_find and photos_bring say so.
+PHOTOS_DOOR_URL = os.environ.get("PHOTOS_DOOR_URL", "").strip().rstrip("/")
+PHOTOS_DOOR_TOKEN = os.environ.get("PHOTOS_DOOR_TOKEN", "").strip()
 
 # Where a person opens Immich, for the links that are handed out. Empty: the external
 # domain set in Immich, else my.immich.app, Immich's own redirect to a person's server.
@@ -3490,31 +3499,36 @@ async def immich_catalog_find(
 
 async def _sheet(assets: List[Dict[str, Any]]) -> ImageContent:
     """The assets as one numbered picture, in reading order."""
-    columns = next(c for c in (1, 2, 3, 4, 6) if c * (c if c < 6 else 4) >= len(assets) or c == 6)
-    cell = min(SHEET_LONG_EDGE // columns, 768)
     gate = asyncio.Semaphore(8)
 
-    async def picture(asset: Dict[str, Any]) -> Optional[PILImage.Image]:
+    async def picture(asset: Dict[str, Any]) -> Optional[bytes]:
         async with gate:
             try:
                 resp = await _request("GET", f"/api/assets/{asset['id']}/thumbnail",
                                       params={"size": "preview"})
             except httpx.HTTPStatusError:
                 return None  # no rendition yet: its number stays, on an empty cell
-        img = PILImage.open(io.BytesIO(resp.content)).convert("RGB")
-        img.thumbnail((cell - 4, cell - 4), PILImage.LANCZOS)
-        return img
+        return resp.content
 
     pictures = await asyncio.gather(*(picture(a) for a in assets))
-    sheet = PILImage.new("RGB", (cell * columns, cell * math.ceil(len(assets) / columns)), "black")
+    return _numbered(pictures, [a.get("type") == "VIDEO" for a in assets])
+
+
+def _numbered(pictures: List[Optional[bytes]], videos: List[bool]) -> ImageContent:
+    """Pictures as one, each with its number; None leaves its cell empty."""
+    columns = next(c for c in (1, 2, 3, 4, 6) if c * (c if c < 6 else 4) >= len(pictures) or c == 6)
+    cell = min(SHEET_LONG_EDGE // columns, 768)
+    sheet = PILImage.new("RGB", (cell * columns, cell * math.ceil(len(pictures) / columns)), "black")
     draw = ImageDraw.Draw(sheet)
     font = ImageFont.load_default(size=24)
-    for n, (asset, img) in enumerate(zip(assets, pictures)):
+    for n, (picture, video) in enumerate(zip(pictures, videos)):
         x, y = cell * (n % columns), cell * (n // columns)
-        if img is not None:
+        if picture is not None:
+            img = PILImage.open(io.BytesIO(picture)).convert("RGB")
+            img.thumbnail((cell - 4, cell - 4), PILImage.LANCZOS)
             sheet.paste(img, (x + (cell - img.width) // 2, y + (cell - img.height) // 2))
         label = str(n + 1)
-        if asset.get("type") == "VIDEO":
+        if video:
             label += " video"
         box = draw.textbbox((x + 8, y + 6), label, font=font)
         draw.rectangle((box[0] - 6, box[1] - 4, box[2] + 6, box[3] + 4), fill="black")
@@ -5558,6 +5572,316 @@ if MCP_MODE == "full":
                   for a in _sync_state_load()["albums"].values()]
         return json.dumps({"jobs": [_job_view(j) for j in _sync_jobs.values()],
                            "remembered_albums": albums}, ensure_ascii=False, indent=1)
+
+
+# --------------------------------------------------------------------------- photos elsewhere
+# A photo that is not in Immich yet: found where it is, and only the chosen ones brought.
+# The searching and the downloading are done on the PC by the photos door, which holds a
+# signed-in Google session and the iCloud folder. So both tools are the main port's alone.
+
+PHOTOS_MAX = 40
+PHOTOS_WAIT_SECONDS = 200.0  # under the client's 230 s timeout
+PHOTOS_REMEMBERED = 2000
+LIVE_PHOTO_MAX_BYTES = 1024 ** 3
+_DOOR_FIND = httpx.Timeout(180.0, connect=10.0)
+_DOOR_FETCH = httpx.Timeout(900.0, connect=10.0)
+
+_photos_found: Dict[tuple, Dict[str, Any]] = {}  # (source, id): what photos_find said of it
+_photos_jobs: Dict[tuple, Dict[str, Any]] = {}   # what photos_bring is still at
+
+
+class PhotoSource(str, Enum):
+    GOOGLE = "google"
+    ICLOUD = "icloud"
+
+
+class PhotosRefused(Exception):
+    """A sentence for the caller. `whole`: no other item would fare better."""
+
+    def __init__(self, sentence: str, whole: bool = False):
+        super().__init__(sentence)
+        self.whole = whole
+
+
+@contextlib.asynccontextmanager
+async def _ask_door(path: str, question: Dict[str, Any], timeout: httpx.Timeout) -> Any:
+    """The door's answer, as a response whose body has not been read."""
+    if not (PHOTOS_DOOR_URL and PHOTOS_DOOR_TOKEN):
+        raise PhotosRefused("The photos door is not set up on the PC: see 'Photos that are not in "
+                            "Immich yet' in the README.", whole=True)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            async with client.stream("POST", PHOTOS_DOOR_URL + path, json=question, headers={
+                    "Authorization": f"Bearer {PHOTOS_DOOR_TOKEN}"}) as resp:
+                if resp.status_code != 200:
+                    await resp.aread()
+                    try:
+                        said = resp.json()
+                    except ValueError:
+                        said = {}
+                    raise PhotosRefused(said.get("error") or f"The photos door on the PC answered "
+                                        f"HTTP {resp.status_code}.", said.get("code") != "item")
+                yield resp
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        raise PhotosRefused("The photos door is not running on the PC. It starts when the person "
+                            "logs on there.", whole=True) from None
+    except httpx.TimeoutException:
+        raise PhotosRefused("The photos door on the PC did not answer in time.") from None
+    except httpx.TransportError:
+        raise PhotosRefused("The photos door on the PC broke off its answer.") from None
+
+
+def _photo_day(value: Optional[str], name: str) -> Optional[str]:
+    if not (value and value.strip()):
+        return None
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise PhotosRefused(f"{name} must be a day, as 2026-12-18.") from None
+
+
+def _photo_moment(hit: Dict[str, Any]) -> Dict[str, Any]:
+    """A hit as _immich_same_moment takes it."""
+    return {"taken_ms": round(datetime.fromisoformat(hit["taken_at"]).timestamp() * 1000),
+            "video": hit["type"] == "video"}
+
+
+async def _same_moments(hits: List[Dict[str, Any]]) -> List[Optional[str]]:
+    gate = asyncio.Semaphore(8)
+
+    async def one(hit: Dict[str, Any]) -> Optional[str]:
+        async with gate:
+            return await _immich_same_moment(_photo_moment(hit))
+
+    return list(await asyncio.gather(*(one(h) for h in hits)))
+
+
+async def _fetch_photo(source: str, given: str, path: str) -> str:
+    """Stream one original from the door to `path`; its file name."""
+    async with _ask_door("/fetch", {"source": source, "id": given}, _DOOR_FETCH) as resp:
+        with open(path, "wb") as fh:
+            async for chunk in resp.aiter_bytes():
+                fh.write(chunk)
+        name = os.path.basename(unquote(resp.headers.get("x-name", "")).replace("\\", "/"))
+    return re.sub(r'[\x00-\x1f"]', "_", name).strip(" .") or "photo"
+
+
+def _live_photo(path: str, folder: str) -> tuple:
+    """((path, name) of the photo, the same of its motion or None), out of the zip that
+    Google gives for a live photo."""
+    parts: Dict[str, tuple] = {}
+    with zipfile.ZipFile(path) as z:
+        for info in z.infolist():
+            name = os.path.basename(info.filename.replace("\\", "/"))
+            kind = folders.MEDIA.get(folders.ending(name), "").partition("/")[0]
+            if not kind or kind in parts:
+                continue
+            if info.file_size > LIVE_PHOTO_MAX_BYTES:
+                raise PhotosRefused(f"{name} in the download is too large.")
+            out = os.path.join(folder, kind)
+            with z.open(info) as packed, open(out, "wb") as fh:
+                shutil.copyfileobj(packed, fh)
+            parts[kind] = (out, name)
+    if not parts:
+        raise PhotosRefused("The download is a zip without a photo or a video in it.")
+    still, motion = parts.get("image"), parts.get("video")
+    return (still, motion) if still else (motion, None)
+
+
+async def _bring_photo(source: str, given: str, hit: Dict[str, Any]) -> Dict[str, str]:
+    """Download one original and put it in Immich, unless Immich holds its bytes."""
+    async def upload(path: str, name: str, which: str, **more: str) -> Dict[str, Any]:
+        mime = (folders.MEDIA.get(folders.ending(name)) or mimetypes.guess_type(name)[0]
+                or "application/octet-stream")
+        return await _immich_post_file(path, name, mime, {
+            "deviceId": f"photos-{source}", "deviceAssetId": f"{source}-{given}{which}",
+            "fileCreatedAt": hit["taken_at"], "fileModifiedAt": hit["taken_at"], **more})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path, motion = os.path.join(tmp, "original"), None
+        name = await _fetch_photo(source, given, path)
+        if folders.ending(name) == ".zip":
+            (path, name), motion = await asyncio.to_thread(_live_photo, path, tmp)
+        sha1 = await asyncio.to_thread(folders.sha1_of, path)
+        check = await _post_json("/api/assets/bulk-upload-check",
+                                 {"assets": [{"id": given, "checksum": sha1}]})
+        held = (check.get("results") or [{}])[0]
+        if held.get("action") == "reject" and held.get("assetId"):
+            return {"status": "already there", "asset_id": held["assetId"]}
+        more = {}
+        if motion:
+            more["livePhotoVideoId"] = (await upload(*motion, "-motion"))["id"]
+        made = await upload(path, name, "", **more)
+    return {"status": "already there" if made.get("status") == "duplicate" else "uploaded",
+            "asset_id": made["id"]}
+
+
+async def _bring_photos(source: str, ids: List[str], album: Optional[str],
+                        job: Dict[str, Any]) -> Dict[str, Any]:
+    hits = [_photos_found[source, i] for i in ids]
+    # All of them before the first upload, or one of a burst would hide the next.
+    there = await _same_moments(hits)
+    items: List[Dict[str, Any]] = []
+    stopped: Optional[PhotosRefused] = None
+    for given, hit, held in zip(ids, hits, there):
+        try:
+            if held:
+                said = {"status": "already there", "asset_id": held}
+            elif stopped:
+                raise stopped
+            else:
+                said = await _bring_photo(source, given, hit)
+        except ImmichDown:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one item must not lose the others
+            if isinstance(exc, PhotosRefused) and exc.whole:
+                stopped = exc
+            said = {"status": "failed",
+                    "error": str(exc) if isinstance(exc, PhotosRefused) else _error(exc)}
+        items.append({"id": given, **said})
+        job["done"] = len(items)
+    done = [i["asset_id"] for i in items if i.get("asset_id")]
+    if stopped and not done:
+        raise stopped
+    answer: Dict[str, Any] = {"items": items}
+    if album and done:
+        try:
+            answer["album_id"], answer["album_name"] = await _immich_album(album, None, None)
+            for asset_id in dict.fromkeys(done):
+                await _file_into_album(answer["album_id"], asset_id)
+        except Exception as exc:  # noqa: BLE001 - what was uploaded must still be told
+            answer["album_error"] = _error(exc)
+    return answer
+
+
+async def photos_find(
+    source: Annotated[PhotoSource, Field(
+        description="google: his Google Photos, with what a partner shares with him. icloud: the "
+                    "iCloud Photos folder on the PC.")],
+    query: Annotated[Optional[str], Field(
+        description="google only: what Google Photos' own search takes - a person, a place, a "
+                    "thing.", max_length=200)] = None,
+    date_from: Annotated[Optional[str], Field(
+        description="The first day, as 2026-12-18. For one day give the same as date_to.")] = None,
+    date_to: Annotated[Optional[str], Field(description="The last day, included.")] = None,
+    max: Annotated[int, Field(  # noqa: A002
+        description="How many to return (1-40).", ge=1, le=PHOTOS_MAX)] = 24,
+) -> list:
+    """Look for photos and videos that may not be in Immich yet, where they are.
+
+    Nothing is downloaded or changed. Look at the numbered picture, choose, and pass the
+    ids of the chosen ones to photos_bring. Give a query, dates, or both; icloud takes
+    dates only. in_immich is the asset Immich has of that type within a second of it, so
+    that one need not be brought.
+
+    In icloud the time is the file's, which can differ from the capture time, and a file
+    that is not on the PC may have no picture: its cell is empty.
+
+    Returns:
+        list: a TextContent with JSON {"hits": [{"n": int, "id": str, "taken_at": str,
+        "type": "photo"|"video", "in_immich": asset id or null}], "more": true when there
+        may be others - narrow the dates}, then an ImageContent with the same numbers. Or
+        one TextContent with a sentence saying what is wrong.
+    """
+    try:
+        words = (query or "").strip() or None
+        first, last = _photo_day(date_from, "date_from"), _photo_day(date_to, "date_to")
+        if first and last and first > last:
+            raise PhotosRefused("date_from is after date_to.")
+        if source == PhotoSource.ICLOUD:
+            if words:
+                raise PhotosRefused("The iCloud folder can be searched only by date: leave out query, "
+                                    "give date_from and date_to, and choose from the picture.")
+            if not (first or last):
+                raise PhotosRefused("Give date_from, date_to or both: the iCloud folder is searched "
+                                    "by date.")
+        elif not (words or first or last):
+            raise PhotosRefused("Give a query or a date to search for.")
+        async with _ask_door("/find", {"source": source.value, "query": words, "date_from": first,
+                                       "date_to": last, "max": max}, _DOOR_FIND) as resp:
+            await resp.aread()
+            said = resp.json()
+        hits = said["hits"]
+        there = await _same_moments(hits)
+        for hit in hits:
+            _photos_found.pop((source.value, hit["id"]), None)
+            _photos_found[source.value, hit["id"]] = {"taken_at": hit["taken_at"], "type": hit["type"]}
+        for old in list(_photos_found)[:-PHOTOS_REMEMBERED]:
+            del _photos_found[old]
+        answer = [TextContent(type="text", text=_compact({
+            "hits": [{"n": n, "id": hit["id"], "taken_at": hit["taken_at"], "type": hit["type"],
+                      "in_immich": held} for n, (hit, held) in enumerate(zip(hits, there), 1)],
+            "more": bool(said.get("more"))}))]
+        if hits:
+            answer.append(_numbered(
+                [base64.b64decode(h["picture"]) if h.get("picture") else None for h in hits],
+                [h["type"] == "video" for h in hits]))
+        return answer
+    except PhotosRefused as exc:
+        return [TextContent(type="text", text=str(exc))]
+    except Exception as exc:  # noqa: BLE001
+        return [TextContent(type="text", text=_error(exc))]
+
+
+async def photos_bring(
+    source: Annotated[PhotoSource, Field(description="The source photos_find was given.")],
+    ids: Annotated[List[str], Field(
+        description="The ids of the chosen ones, from photos_find.", min_length=1,
+        max_length=PHOTOS_MAX)],
+    album: Annotated[Optional[str], Field(
+        description="The Immich album to file them under. Matched case-insensitively; created if "
+                    "absent. Omit for none.")] = None,
+) -> str:
+    """Bring chosen photos and videos into Immich, at original quality, with their time.
+
+    Only these are downloaded. One that Immich has already - of that type within a second
+    of it, or the same bytes - is not uploaded again, and is put in the album too. Nothing
+    is changed or deleted in Google Photos or iCloud.
+
+    Large videos take minutes. If the answer says "running", call again with the same
+    arguments for the result; nothing is downloaded twice.
+
+    Returns:
+        str: JSON {"items": [{"id": str, "status": "uploaded"|"already there"|"failed",
+                   "asset_id": str, or "error": str when failed}],
+                   "album_id": str, "album_name": str, "album_error": str}
+             or {"status": "running", "done": int, "of": int, "next": str},
+             or a sentence saying what is wrong.
+    """
+    try:
+        if album is not None and not album.strip():
+            raise PhotosRefused("album is empty.")
+        wanted = list(dict.fromkeys(ids))
+        key = (source.value, tuple(wanted), (album or "").strip())
+        job = _photos_jobs.get(key)
+        if job is None:
+            if any((source.value, i) not in _photos_found for i in wanted):
+                raise PhotosRefused("Not every id is from a recent photos_find with this source. "
+                                    "Call photos_find again and use the ids it returns.")
+            job = _photos_jobs[key] = {"done": 0}
+            job["task"] = asyncio.get_running_loop().create_task(
+                _bring_photos(source.value, wanted, key[2] or None, job))
+        await asyncio.wait({job["task"]}, timeout=PHOTOS_WAIT_SECONDS)
+        if not job["task"].done():
+            return _compact({"status": "running", "done": job["done"], "of": len(wanted),
+                             "next": "Call photos_bring again with the same arguments."})
+        _photos_jobs.pop(key, None)
+        return json.dumps(job["task"].result(), ensure_ascii=False, indent=1)
+    except PhotosRefused as exc:
+        return str(exc)
+    except Exception as exc:  # noqa: BLE001
+        return _error(exc)
+
+
+if MCP_MODE == "full":
+    mcp.tool(name="photos_find",
+             annotations={"title": "Find photos in Google Photos or iCloud", "readOnlyHint": True,
+                          "destructiveHint": False, "idempotentHint": True,
+                          "openWorldHint": True})(photos_find)
+    mcp.tool(name="photos_bring",
+             annotations={"title": "Bring chosen photos into Immich", "readOnlyHint": False,
+                          "destructiveHint": False, "idempotentHint": True,
+                          "openWorldHint": True})(photos_bring)
 
 
 # --------------------------------------------------------------------------- health
