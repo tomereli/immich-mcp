@@ -265,7 +265,7 @@ def test_the_service_is_read_off_the_container(machine):
     assert svc == {"container": "immich_mcp_live", "project": "immich-mcp-live",
                    "service": "immich-mcp-live", "files": [r"C:\live\docker-compose.yml"],
                    "workdir": r"C:\live", "image": IMAGE, "image_id": "sha256:running",
-                   "url": "http://127.0.0.1:3002", "private": ""}
+                   "url": "http://127.0.0.1:3002", "private": "", "door": ""}
 
 
 def _compose_files(call: list[str]) -> list[str]:
@@ -400,6 +400,24 @@ def test_the_photos_door_is_restarted_and_its_key_reaches_the_container_only(mac
     assert "door-secret" not in json.dumps(out)
     assert out["photos_door"] == "restarted"
     assert [c[1] for c in machine.calls if c[0] == "schtasks"] == ["/End", "/Run"]
+
+
+def test_a_door_installed_after_the_deploy_reaches_the_build_that_is_live(machine, tmp_path):
+    machine.running = machine.images[IMAGE + ":latest"] = NEW
+    (tmp_path / "door").mkdir()
+    (tmp_path / "door" / "token").write_text("door-secret", encoding="ascii")
+
+    code, out = _deploy(tmp_path)
+
+    assert code == 0 and out["live"] == NEW and out["verified"], out
+    assert 'PHOTOS_DOOR_TOKEN: "door-secret"' in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert not [c for c in machine.calls if c[:2] == ["docker", "build"]]
+
+    machine.inspect[0]["Config"]["Env"] = ["PHOTOS_DOOR_TOKEN=door-secret"]
+    machine.calls.clear()
+    code, out = _deploy(tmp_path)
+    assert code == 0 and out["summary"] == "already live"
+    assert not [c for c in machine.calls if c[:2] == ["docker", "compose"]]
 
 
 def test_without_a_photos_door_the_deploy_goes_on(machine, tmp_path):

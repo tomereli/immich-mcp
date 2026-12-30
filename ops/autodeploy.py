@@ -175,7 +175,8 @@ def service_of(container: str = CONTAINER) -> dict:
     return {"container": container, "project": project, "service": service, "files": files,
             "workdir": workdir, "image": image.rsplit(":", 1)[0] if ":" in image.split("/")[-1] else image,
             "image_id": info.get("Image") or "", "url": "http://127.0.0.1:%s" % port,
-            "private": container_info.private_address(info)}
+            "private": container_info.private_address(info),
+            "door": container_info.env(info).get("PHOTOS_DOOR_TOKEN", "")}
 
 
 def _tailscale(what: str) -> dict:
@@ -494,7 +495,16 @@ def _holding_the_lock(repo: Path, log) -> tuple[int, dict]:
 
 
 def _already_live(repo: Path, svc: dict, sha: str, out: dict) -> tuple[int, dict]:
-    if not waits_to_be_verified(repo, sha):
+    door = door_settings()
+    if door and door["PHOTOS_DOOR_TOKEN"] != svc["door"]:
+        # Installed since this build went live: the same image, with the door's key.
+        out["photos_door"] = restart_door()
+        up = compose_up(svc)
+        if up.returncode != 0 or not wait_for(svc, sha):
+            out.update(summary="the container did not come back with the photos door's key",
+                       detail=(up.stderr or "").strip()[-600:], gate=RED_GATE)
+            return 1, out
+    elif not waits_to_be_verified(repo, sha):
         out.update(shipped=True, summary="already live", live=sha)
         return 0, out
     checked = verify(repo, svc, sha)

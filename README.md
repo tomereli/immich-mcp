@@ -153,9 +153,10 @@ Set it up once, on the PC, in PowerShell. It needs Chrome and Python 3.12 or lat
 ```powershell
 python door\photos_door.py install
 python door\photos_door.py sign-in
+python ops\autodeploy.py
 ```
 
-`install` makes a Python environment and a key, and a scheduled task that starts the door at logon. `sign-in` opens an ordinary Chrome window with that profile: sign in to Google, wait for the photos to show, and close it. In that window other hosts are not found, but nothing is logged. The next deploy gives the container the address and the key, and every deploy restarts the door.
+`install` makes a Python environment and a key, and a scheduled task that starts the door at logon. `sign-in` opens an ordinary Chrome window with that profile: sign in to Google, wait for the photos to show, and close it. In that window other hosts are not found, but nothing is logged. The deploy gives the container the address and the key, also when its build is live already. Every deploy of a new build restarts the door.
 
 When Google asks to sign in again, both tools answer "Google sign-in is needed in the photos browser on the PC". Run `sign-in` again.
 
