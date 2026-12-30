@@ -81,7 +81,11 @@ class Machine:
             return self.done(args)
         if "tailscale" in args[0]:
             return self.done(args, code=127, err="not found")
+        if args[0] == "schtasks":
+            return self.done(args)
         if args[1].endswith("verify.py"):
+            # A change of Google's page must not put the old build back.
+            assert env["IMMICH_MCP_ASK_PHOTOS"] == "0"
             code = self.verify_codes.pop(0) if self.verify_codes else 0
             out = {0: "ok   healthz\nok   build\n", 1: "ok   healthz\nFAIL build: running x\n",
                    3: "did not run: no bearer token\n"}[code]
@@ -95,6 +99,7 @@ def machine(monkeypatch, tmp_path):
     monkeypatch.setattr(autodeploy, "_run", m.run)
     monkeypatch.setattr(autodeploy, "DEPLOY_LOCK", tmp_path / "deploy.lock")
     monkeypatch.setattr(autodeploy, "LIMITS_FILE", tmp_path / "compose-limits.yml")
+    monkeypatch.setattr(autodeploy, "DOOR_HOME", tmp_path / "door")
     monkeypatch.setattr(autodeploy, "live_build",
                         lambda svc: {} if m.running == "never" else {"sha": m.running})
     monkeypatch.setattr(autodeploy.time, "sleep", lambda s: None)
@@ -260,7 +265,7 @@ def test_the_service_is_read_off_the_container(machine):
     assert svc == {"container": "immich_mcp_live", "project": "immich-mcp-live",
                    "service": "immich-mcp-live", "files": [r"C:\live\docker-compose.yml"],
                    "workdir": r"C:\live", "image": IMAGE, "image_id": "sha256:running",
-                   "url": "http://127.0.0.1:3002", "private": ""}
+                   "url": "http://127.0.0.1:3002", "private": "", "door": "", "duet": ""}
 
 
 def _compose_files(call: list[str]) -> list[str]:
@@ -382,6 +387,46 @@ def test_a_mount_docker_refuses_does_not_stop_the_way_back(machine, tmp_path, mo
     assert machine.running == OLD and out["live"] == OLD
 
 
+# --------------------------------------------------------------- the photos door
+
+def test_the_photos_door_is_restarted_and_its_key_reaches_the_container_only(machine, tmp_path):
+    (tmp_path / "door").mkdir()
+    (tmp_path / "door" / "token").write_text("door-secret\n", encoding="ascii")
+    code, out = _deploy(tmp_path)
+    assert code == 0, out
+    said = autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert 'PHOTOS_DOOR_TOKEN: "door-secret"' in said
+    assert 'PHOTOS_DOOR_URL: "http://host.docker.internal:3105"' in said
+    assert "door-secret" not in json.dumps(out)
+    assert out["photos_door"] == "restarted"
+    assert [c[1] for c in machine.calls if c[0] == "schtasks"] == ["/End", "/Run"]
+
+
+def test_a_door_installed_after_the_deploy_reaches_the_build_that_is_live(machine, tmp_path):
+    machine.running = machine.images[IMAGE + ":latest"] = NEW
+    (tmp_path / "door").mkdir()
+    (tmp_path / "door" / "token").write_text("door-secret", encoding="ascii")
+
+    code, out = _deploy(tmp_path)
+
+    assert code == 0 and out["live"] == NEW and out["verified"], out
+    assert 'PHOTOS_DOOR_TOKEN: "door-secret"' in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert not [c for c in machine.calls if c[:2] == ["docker", "build"]]
+
+    machine.inspect[0]["Config"]["Env"] = ["PHOTOS_DOOR_TOKEN=door-secret"]
+    machine.calls.clear()
+    code, out = _deploy(tmp_path)
+    assert code == 0 and out["summary"] == "already live"
+    assert not [c for c in machine.calls if c[:2] == ["docker", "compose"]]
+
+
+def test_without_a_photos_door_the_deploy_goes_on(machine, tmp_path):
+    code, out = _deploy(tmp_path)
+    assert code == 0 and out["photos_door"] == "not installed"
+    assert "PHOTOS_DOOR" not in autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert not [c for c in machine.calls if c[0] == "schtasks"]
+
+
 # ------------------------------------------------------------ the upload addresses
 
 def _served(*mounts):
@@ -453,3 +498,22 @@ def test_the_deploy_sets_the_address_and_never_says_it(machine, tmp_path, monkey
     assert "secret-path" not in json.dumps(out) + "".join(logged)
     record = tmp_path / "ops" / "deployed.json"
     assert not record.exists() or "secret-path" not in record.read_text(encoding="utf-8")
+
+
+def test_duets_key_is_passed_by_name_and_reaches_a_build_that_is_live(machine, tmp_path):
+    machine.running = machine.images[IMAGE + ":latest"] = NEW
+    (tmp_path / ".env").write_text("MCP_DUET_TOKEN=duet-secret\n", encoding="utf-8")
+    labels = machine.inspect[0]["Config"]["Labels"]
+    labels["com.docker.compose.project.working_dir"] = str(tmp_path)
+
+    code, out = _deploy(tmp_path)
+
+    assert code == 0 and out["verified"], out
+    said = autodeploy.LIMITS_FILE.read_text(encoding="utf-8")
+    assert 'MCP_DUET_TOKEN: "${MCP_DUET_TOKEN:-}"' in said
+    assert "duet-secret" not in said + json.dumps(out)
+
+    machine.inspect[0]["Config"]["Env"] = ["MCP_DUET_TOKEN=duet-secret"]
+    machine.calls.clear()
+    code, out = _deploy(tmp_path)
+    assert code == 0 and out["summary"] == "already live"

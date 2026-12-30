@@ -1,0 +1,3 @@
+# The photos door runs on the PC, outside the container, with the Chrome installed there.
+playwright>=1.49
+pillow>=10.3

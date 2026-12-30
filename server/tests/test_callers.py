@@ -29,7 +29,8 @@ CALLERS = "agent=agent-secret,other=other-secret"
 ADDED = {"immich_create_album", "immich_add_to_album", "immich_tag_assets",
          "immich_picker_page", "immich_catalog_pick", "immich_upload_file",
          "immich_move_file", "immich_delete_file", "immich_trash_assets",
-         "cleanup_media", "immich_upload_ticket", "immich_download_ticket"}
+         "cleanup_media", "immich_upload_ticket", "immich_download_ticket",
+         "photos_find", "photos_bring"}
 REFUSED = {"immich_upload_image", "immich_restore_assets",
            "immich_update_album", "immich_delete_album", "immich_remove_from_album",
            "immich_sync_google_album", "immich_sync_status", "immich_catalog_write"}

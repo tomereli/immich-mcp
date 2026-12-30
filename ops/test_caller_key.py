@@ -250,3 +250,46 @@ def test_the_serve_line_leads_to_the_private_port_and_is_never_a_funnel():
     line = json.loads((Path(__file__).parent / "publish.json").read_text(encoding="utf-8"))
     assert set(line) == {"serve"}
     assert line["serve"]["target"] == "http://127.0.0.1:%d/mcp" % caller_key.PRIVATE_PORT
+
+
+# ------------------------------------------------------------------ duet's file
+
+def _funnel(monkeypatch, public=True, proxy="http://127.0.0.1:3002"):
+    said = {"TCP": {"443": {"HTTPS": True}}, "AllowFunnel": {"pc.example:443": public},
+            "Web": {"pc.example:443": {"Handlers": {"/immichmcp": {"Proxy": proxy}}}}}
+    monkeypatch.setattr(autodeploy, "_tailscale", lambda what: said if what == "serve" else {})
+
+
+@pytest.mark.parametrize("proxy, url", [
+    ("http://127.0.0.1:3002", "https://pc.example/immichmcp/mcp"),
+    ("http://127.0.0.1:3002/mcp", "https://pc.example/immichmcp"),
+])
+def test_duets_url_goes_to_a_new_file_and_its_key_to_the_env(machine, tmp_path, monkeypatch,
+                                                            capsys, proxy, url):
+    _funnel(monkeypatch, proxy=proxy)
+    monkeypatch.setattr(autodeploy, "REPO_ROOT", tmp_path / "repo")
+    assert caller_key.main(["duet-file", str(tmp_path / "duet.txt")]) == 0
+
+    key = autodeploy.duet_key(_env(machine).decode())
+    assert len(key) >= 32 and _env(machine).startswith(ENV)
+    assert (tmp_path / "duet.txt").read_text(encoding="utf-8") == "%s?token=%s\n" % (url, key)
+    assert key not in capsys.readouterr().out and machine.ups == []
+
+    assert caller_key.main(["duet-file", str(tmp_path / "again.txt")]) == 0
+    assert autodeploy.duet_key(_env(machine).decode()) == key
+
+
+@pytest.mark.parametrize("why", ["inside the repository", "exists", "not public"])
+def test_a_duet_file_that_cannot_be_written_changes_nothing(machine, tmp_path, monkeypatch, why):
+    _funnel(monkeypatch, public=why != "not public")
+    monkeypatch.setattr(autodeploy, "REPO_ROOT", tmp_path / "repo")
+    to = tmp_path / ("repo/duet.txt" if why == "inside the repository" else "duet.txt")
+    if why == "exists":
+        to.write_text("mine", encoding="utf-8")
+    assert caller_key.main(["duet-file", str(to)]) == 1
+    assert _env(machine) == ENV
+
+
+def test_duet_is_not_a_caller_to_add(machine):
+    assert caller_key.main(["add", "duet", "--sha256", HEX]) == 1
+    assert _env(machine) == ENV

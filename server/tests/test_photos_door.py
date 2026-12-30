@@ -1,0 +1,353 @@
+# -*- coding: utf-8 -*-
+"""The photos door: the iCloud folder, who may ask, and Google Photos in a real Chrome.
+
+The pages are made up, in the shape Google Photos sends: no account is signed in here and
+nothing reaches the internet. The browser tests need Playwright and Chrome, which CI has.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import http.client
+import http.server
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "door"))
+import google_photos  # noqa: E402
+import icloud_photos  # noqa: E402
+import photos_door  # noqa: E402
+from refused import Refused  # noqa: E402
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+PAGE = (FIXTURES / "google_search_page.html").read_text(encoding="utf-8")
+BATCH = (FIXTURES / "google_search_batch.txt").read_text(encoding="utf-8")
+PHOTO, VIDEO, LATER = "AF1QipSearchPhoto", "AF1QipSearchVideo", "AF1QipSearchLater"
+DAY = dt.date(2026, 12, 18)
+
+
+# ------------------------------------------------------------------ where it may go
+
+@pytest.mark.parametrize("url", [
+    "https://photos.google.com/search/masha",
+    "https://accounts.google.com/v3/signin",
+    "https://video-downloads.googleusercontent.com/x",
+    "https://photos.fife.usercontent.google.com/pw/x=d",
+])
+def test_the_doors_own_hosts_may_be_opened(url):
+    assert google_photos.may_open(url)
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.google.com/photos/about", "https://mail.google.com/", "https://example.com/",
+    "http://photos.google.com/", "https://photos.google.com:8443/", "file:///C:/Windows/win.ini",
+    "https://photos.google.com@evil.example/", "https://photos.google.com.evil.example/",
+    "https://evilgoogleusercontent.com/", "https://www.gstatic.com/x.html", "about:blank", "",
+])
+def test_everything_else_may_not(url):
+    assert not google_photos.may_open(url)
+
+
+# --------------------------------------------------------------------- the words
+
+@pytest.mark.parametrize("query, start, end, words", [
+    (None, DAY, DAY, "18 December 2026"),
+    (None, dt.date(2026, 12, 1), dt.date(2026, 12, 20), "December 2026"),
+    (None, dt.date(2026, 3, 1), dt.date(2026, 12, 20), "2026"),
+    ("masha", DAY, DAY, "masha 18 December 2026"),
+    ("masha", None, None, "masha"),
+    ("masha", dt.date(2025, 3, 1), None, "masha"),
+])
+def test_dates_become_words_google_searches_by(query, start, end, words):
+    assert google_photos.search_words(query, start, end) == words
+
+
+def test_dates_alone_over_several_years_are_refused():
+    with pytest.raises(Refused, match="one year"):
+        google_photos.search_words(None, dt.date(2025, 3, 1), DAY)
+
+
+def test_items_are_read_by_their_shape_wherever_they_are():
+    found = google_photos.items_of(google_photos.data_in(PAGE))
+    assert list(found) == [PHOTO, VIDEO]
+    assert found[PHOTO].taken_at == "2026-12-18T19:30:00+02:00" and not found[PHOTO].video
+    assert found[VIDEO].video
+    assert list(google_photos.items_of(google_photos.data_in(BATCH))) == [LATER]
+
+
+def test_a_picture_address_off_google_is_no_item():
+    assert not google_photos.items_of([[PHOTO, ["https://evil.example/x", 4, 3], 1787000000000, "k", 0]])
+
+
+def test_nothing_with_an_address_is_logged_whole():
+    said = photos_door.scrubbed("goto https://lh3.googleusercontent.com/pw/SECRET=d?authuser=0 failed")
+    assert "SECRET" not in said and "authuser" not in said and "lh3.googleusercontent.com" in said
+
+
+# ------------------------------------------------------------------ the iCloud folder
+
+def _file(folder: Path, name: str, when: dt.datetime) -> Path:
+    path = folder / name
+    path.write_bytes(name.encode())
+    os.utime(path, (when.timestamp(), when.timestamp()))
+    return path
+
+
+@pytest.fixture
+def cloud(tmp_path):
+    folder = tmp_path / "cloud"
+    folder.mkdir()
+    _file(folder, "IMG_2.MOV", dt.datetime(2026, 12, 18, 23, 59))
+    _file(folder, "IMG_1.HEIC", dt.datetime(2026, 12, 18, 0, 0, 5))
+    _file(folder, "IMG_0.HEIC", dt.datetime(2026, 12, 17, 23, 59))
+    _file(folder, "notes.txt", dt.datetime(2026, 12, 18, 12, 0))
+    return icloud_photos.ICloudPhotos(folder)
+
+
+def test_the_folder_is_listed_by_day_without_reading_a_file(cloud, monkeypatch):
+    monkeypatch.setattr("builtins.open", lambda *a, **k: pytest.fail("a file was opened"))
+    monkeypatch.setattr(icloud_photos, "picture", lambda path, stored: None)
+    said = cloud.find(None, DAY, DAY, 10)
+    assert [(h["id"], h["type"]) for h in said["hits"]] == [("IMG_1.HEIC", "photo"), ("IMG_2.MOV", "video")]
+    assert dt.datetime.fromisoformat(said["hits"][0]["taken_at"]) == \
+        dt.datetime(2026, 12, 18, 0, 0, 5).astimezone()
+    assert said["more"] is False
+    assert cloud.find(None, DAY, DAY, 1)["more"] is True
+
+
+def test_a_placeholder_is_told_from_a_file_that_is_here():
+    assert icloud_photos.is_placeholder(0x400000 | 0x20)
+    assert not icloud_photos.is_placeholder(0x20)
+
+
+def test_a_placeholders_picture_comes_from_the_cache_only(cloud, monkeypatch):
+    asked = []
+    monkeypatch.setattr(icloud_photos, "is_placeholder", lambda attributes: True)
+    monkeypatch.setattr(icloud_photos, "picture", lambda path, stored: asked.append(stored))
+    cloud.find(None, DAY, DAY, 10)
+    assert asked == [False, False]
+
+
+@pytest.mark.parametrize("name", ["../secret.jpg", "notes.txt", "gone.jpg", "C:/Windows/x.jpg", ""])
+def test_only_a_photo_of_the_folder_is_opened(cloud, name, tmp_path):
+    (tmp_path / "secret.jpg").write_bytes(b"no")
+    with pytest.raises(Refused):
+        cloud.fetch(name, tmp_path)
+
+
+def test_a_file_is_read_and_left_as_it_was(cloud, tmp_path):
+    path, name = cloud.fetch("IMG_1.HEIC", tmp_path)
+    assert name == "IMG_1.HEIC" and Path(path).read_bytes() == b"IMG_1.HEIC"
+    assert Path(path) == cloud.folder / "IMG_1.HEIC"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks the Windows shell for the picture")
+def test_windows_gives_the_picture_of_a_file_that_is_here(tmp_path):
+    Image.new("RGB", (900, 600), (200, 30, 30)).save(tmp_path / "red.jpg")
+    img = icloud_photos.picture(tmp_path / "red.jpg", True)
+    assert img is not None and img.width > img.height
+    red, green, _ = img.getpixel((img.width // 2, img.height // 2))
+    assert red > 150 and green < 90
+
+
+# ----------------------------------------------------------------------- who may ask
+
+class Shelf:
+    def __init__(self, tmp_path):
+        self.tmp_path = tmp_path
+        self.fail = None
+
+    def find(self, query, start, end, most):
+        if self.fail:
+            raise self.fail
+        return {"hits": [{"id": "x", "query": query, "from": str(start), "most": most}], "more": False}
+
+    def fetch(self, given, folder):
+        path = Path(folder) / "download"
+        path.write_bytes(b"whole file")
+        self.left = path
+        return str(path), "תמונה.jpg"
+
+
+@pytest.fixture
+def asked(tmp_path):
+    shelf = Shelf(tmp_path)
+    httpd = photos_door.server({"google": shelf}, "right", port=0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def ask(path, body, token="right"):
+        conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+        conn.request("POST", path, json.dumps(body), {"Authorization": "Bearer " + token})
+        response = conn.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+
+    ask.shelf, ask.httpd = shelf, httpd
+    yield ask
+    httpd.shutdown()
+    httpd.server_close()
+
+
+FIND = {"source": "google", "query": "masha", "date_from": "2026-12-18", "date_to": None, "max": 5}
+
+
+def test_the_door_answers_on_loopback_and_to_its_token_only(asked):
+    assert asked.httpd.server_address[0] == "127.0.0.1"
+    assert asked("/find", FIND, token="wrong")[0] == 401
+    assert asked("/find", FIND, token="")[0] == 401
+    status, _, raw = asked("/find", FIND)
+    assert status == 200
+    assert json.loads(raw)["hits"] == [{"id": "x", "query": "masha", "from": "2026-12-18", "most": 5}]
+
+
+def test_a_file_is_sent_whole_and_the_doors_copy_is_removed(asked):
+    status, headers, raw = asked("/fetch", {"source": "google", "id": "x"})
+    assert (status, raw) == (200, b"whole file")
+    assert headers["X-Name"] == "%D7%AA%D7%9E%D7%95%D7%A0%D7%94.jpg"
+    assert asked("/find", FIND)[0] == 200  # one at a time: the first is over when this answers
+    assert not asked.shelf.left.exists()
+
+
+def test_a_refusal_is_its_sentence_and_a_crash_says_no_address(asked):
+    asked.shelf.fail = Refused("Google sign-in is needed", "sign-in")
+    status, _, raw = asked("/find", FIND)
+    assert status == 409 and json.loads(raw) == {"error": "Google sign-in is needed", "code": "sign-in"}
+    asked.shelf.fail = RuntimeError("at https://photos.google.com/x?token=SECRET")
+    status, _, raw = asked("/find", FIND)
+    assert status == 500 and b"SECRET" not in raw and b"RuntimeError" in raw
+
+
+# -------------------------------------------------------------------- in a real Chrome
+
+if os.environ.get("CI"):
+    import playwright  # noqa: F401 - CI installs it; there these tests must run
+
+
+class Google:
+    """Answers for Google inside the browser, behind the door's own guard."""
+
+    def __init__(self):
+        self.signed_in = True
+        self.asked: list[str] = []
+        self.page = PAGE
+
+    def tap(self, context):
+        if self.signed_in:
+            context.add_cookies([{"name": "SID", "value": "x", "domain": ".google.com", "path": "/",
+                                  "secure": True}])
+        context.route("**/*", self.answer)
+
+    def answer(self, route):
+        url = route.request.url
+        self.asked.append(url)
+        if "/search/" in url and "/photo/" not in url:
+            return route.fulfill(content_type="text/html", body=self.page)
+        if "batchexecute" in url:
+            return route.fulfill(content_type="application/json", body=BATCH)
+        if "/photo/" in url:
+            return route.fulfill(content_type="text/html", body="""<body><script>
+                addEventListener('keydown', e => { if (e.shiftKey && e.code == 'KeyD')
+                  location.href = 'https://video-downloads.googleusercontent.com/SECRET'; });
+                </script></body>""")
+        if "video-downloads" in url:
+            return route.fulfill(body=b"the original", headers={
+                "content-type": "image/heic",
+                "content-disposition": 'attachment; filename="IMG_7.HEIC"'})
+        if "lh3.googleusercontent.com" in url:
+            buf = Path(self.tmp / "thumb.jpg")
+            Image.new("RGB", (40, 30), "blue").save(buf)
+            return route.fulfill(content_type="image/jpeg", body=buf.read_bytes())
+        if url.startswith("https://accounts.google.com/"):
+            return route.fulfill(content_type="text/html", body="Sign in")
+        return route.abort()
+
+
+@pytest.fixture
+def google(tmp_path):
+    pytest.importorskip("playwright")
+    fake = Google()
+    fake.tmp = tmp_path
+    fake.door = google_photos.GooglePhotos(tmp_path / "profile", tap=fake.tap)
+    return fake
+
+
+def test_a_search_reads_the_results_and_scrolls_for_more(google):
+    said = google.door.find("masha", DAY, DAY, 10)
+    assert [(h["id"], h["taken_at"], h["type"]) for h in said["hits"]] == [
+        (PHOTO, "2026-12-18T19:30:00+02:00", "photo"),
+        (VIDEO, "2026-12-18T19:31:00+02:00", "video"),
+        (LATER, "2026-12-18T20:00:00+02:00", "photo")]
+    assert all(h["picture"] for h in said["hits"]) and said["more"] is False
+    assert "googleusercontent" not in json.dumps(said)
+    assert any("/search/masha%2018%20December%202026" in u for u in google.asked)
+
+
+def test_a_hit_outside_the_dates_is_left_out(google):
+    said = google.door.find("masha", dt.date(2026, 12, 19), dt.date(2026, 12, 19), 10)
+    assert said["hits"] == []
+
+
+def test_only_the_asked_original_is_downloaded(google, tmp_path):
+    google.door.find("masha", None, None, 1)
+    path, name = google.door.fetch(PHOTO, tmp_path)
+    assert name == "IMG_7.HEIC" and Path(path).read_bytes() == b"the original"
+    assert [u for u in google.asked if "/photo/" in u] == [
+        "https://photos.google.com/search/Q2dZ/photo/" + PHOTO]
+    with pytest.raises(Refused, match="photos_find"):
+        google.door.fetch("AF1QipNeverFound", tmp_path)
+
+
+def test_signed_out_says_to_sign_in_before_anything_is_opened(google):
+    google.signed_in = False
+    with pytest.raises(Refused, match="^Google sign-in is needed in the photos browser on the PC$"):
+        google.door.find("masha", None, None, 5)
+    assert google.asked == []
+
+
+def test_a_page_that_leads_to_sign_in_says_so_too(google):
+    google.page = "<script>location.href='https://accounts.google.com/v3/signin'</script>"
+    with pytest.raises(Refused, match="sign-in is needed"):
+        google.door.find("masha", None, None, 5)
+
+
+def test_results_that_cannot_be_read_are_an_error_and_not_an_empty_answer(google):
+    google.page = '<a href="./search/Q2dZ/photo/AF1QipUnknown">x</a>'
+    with pytest.raises(Refused, match="page has changed"):
+        google.door.find("masha", None, None, 5)
+
+
+def test_another_address_is_refused_and_logged(google, caplog):
+    with google.door.browser() as context:
+        page = context.new_page()
+        with pytest.raises(Exception, match="ERR_BLOCKED_BY_CLIENT"):
+            page.goto("https://mail.google.com/mail/?secret=1")
+    assert google.asked == []
+    assert "refused" in caplog.text and "mail.google.com" in caplog.text and "secret" not in caplog.text
+
+
+def test_chrome_itself_finds_no_other_host(google, monkeypatch):
+    """What a redirect leads to passes no route handler: Chrome's own resolver stops it."""
+    class Local(http.server.BaseHTTPRequestHandler):
+        hits = 0
+
+        def do_GET(self):
+            Local.hits += 1
+            self.send_response(200)
+            self.end_headers()
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Local)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    monkeypatch.setattr(google_photos, "may_open", lambda url: True)
+    google.door.tap = lambda context: None
+    try:
+        with google.door.browser() as context:
+            with pytest.raises(Exception, match="ERR_NAME_NOT_RESOLVED"):
+                context.new_page().goto("http://127.0.0.1:%d/" % httpd.server_address[1])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert Local.hits == 0

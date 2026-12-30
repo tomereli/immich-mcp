@@ -39,6 +39,8 @@ you: "has the hoya put out new growth since June?"
 | `immich_upload_image` | add an image and file it under an album **by name**, created if absent | full |
 | `immich_sync_google_album` | pull a **shared** Google Photos album into Immich and mirror it into an album, additively; with no url, re-sync every album synced before. Fetches only Google Photos hosts, every redirect checked | full |
 | `immich_sync_status` | a long sync's job: progress, result or failure; and the remembered albums | full |
+| `photos_find` | look in Google Photos, by its own search, or in the PC's iCloud Photos folder, by date: up to 40 hits with their time, whether Immich has them, and one numbered image - see [Photos that are not in Immich yet](#photos-that-are-not-in-immich-yet) | full |
+| `photos_bring` | download only the chosen ones, at original quality, and upload them to Immich with their time | full |
 | `immich_create_album` | create an empty album | full |
 | `immich_add_to_album` | add existing assets to an album | full |
 | `immich_tag_assets` | tag existing assets by tag **name**, created if absent | full |
@@ -120,6 +122,45 @@ immich_upload_file(destination="both", album_name="Trip", path="...", project="t
 - **From another machine.** MCP has no way for a client to send a file, so `immich_upload_ticket(filename, size, ...)` returns an address and a `curl` command, and the file goes there over HTTP. The ticket in the address is random, kept only as its hash, and works once, for that name, up to that size (2 GB at most), for 15 minutes, on the listener that gave it. The file is written to `Uploads` in the first of `FILE_ROOTS`, under a temporary name until it is whole, and then handled as `immich_upload_file` does. The addresses are `UPLOAD_URL` and `UPLOAD_PRIVATE_URL`; `ops/autodeploy.py` reads them off `tailscale serve` and `tailscale funnel`, and a listener without one gives no tickets. The caller needs network access to that address.
 - **Old drafts.** `cleanup_media("trip")` lists a project's drafts that a newer upload of the same name replaced in the same place (`Trailer v46.mp4` and `Trailer v47.mp4` are one name) and those older than 14 days, and changes nothing. With `dry_run=false` and the list's `confirm` it removes exactly that list: to Immich's trash, and out of the iCloud folder. A list that has changed since is refused. A final, a favourite in Immich, and anything not in the ledger are never on it.
 - **The link** starts with `IMMICH_WEB_URL`, else the external domain set in Immich, else `https://my.immich.app`, Immich's own redirect to a person's server.
+
+---
+
+## Photos that are not in Immich yet
+
+A photo that is in Google Photos or iCloud is found where it is, and only the chosen ones are brought. Nothing is synced, and nothing is changed or deleted there.
+
+```
+photos_find(source="google", query="Masha", date_from="2026-12-18", date_to="2026-12-18")
+  -> {"hits": [{"n", "id", "taken_at", "type", "in_immich"}], "more"} and one numbered image
+photos_bring(source="google", ids=["..."], album="Film")
+  -> {"items": [{"id", "status": "uploaded"|"already there"|"failed", "asset_id"}], ...}
+```
+
+- **Google Photos.** Its API cannot search a library, so the search runs in its web page: people, places, things and dates, over what is in the library. The download is the page's own.
+- **iCloud.** The folder iCloud for Windows keeps, `Pictures\iCloud Photos\Photos`, by date only. Listing downloads nothing; reading a chosen file is what makes Windows fetch it. The time is the file's, and a file that is not on the PC has a picture only if Windows holds a thumbnail of it.
+- **Twice.** An item is not uploaded again when Immich has an asset of its type within a second of it, or its bytes. A live photo that Google sends as a zip becomes a live photo in Immich.
+- **Who.** The main port, and every caller key, `duet` included. A caller gets the two tools and nothing else of the Google session: no address, page or cookie passes through them.
+
+### The photos door
+
+`door/photos_door.py` does the searching and downloading. It runs on the PC, outside the container, listens on `127.0.0.1:3105`, and answers only whoever has its key. It opens Chrome only while it answers, with a profile of its own:
+
+- Only `photos.google.com` and Google's sign-in and download hosts can be opened. Every navigation is checked, a refused one is logged, and Chrome runs with a resolver that finds no other host.
+- The profile with the Google session, the key and the log are in `~/.immich-photos-door`, outside the repository. No answer has a page, an address or a cookie in it, and the log has only host names.
+
+Set it up once, on the PC, in PowerShell. It needs Chrome and Python 3.12 or later:
+
+```powershell
+python door\photos_door.py install
+python door\photos_door.py sign-in
+python ops\autodeploy.py
+```
+
+`install` makes a Python environment and a key, and a scheduled task that starts the door at logon. `sign-in` opens an ordinary Chrome window with that profile: sign in to Google, wait for the photos to show, and close it. In that window other hosts are not found, but nothing is logged. The deploy gives the container the address and the key, also when its build is live already. Every deploy of a new build restarts the door.
+
+When Google asks to sign in again, both tools answer "Google sign-in is needed in the photos browser on the PC". Run `sign-in` again.
+
+`ops/verify.py` runs one known search (`IMMICH_MCP_PHOTOS_QUERY`, "December 2025") and is red when no hit with a time comes back, so a change of Google's page shows. A deploy leaves that check out. `install` also registers a task that asks it every night (`ops/nightly_photos.py`, 03:30, or when the PC next wakes). When it is red, one issue is opened in this repository, or the open one gets a comment. The text is the check's sentence, with no hit, id or result.
 
 ---
 
@@ -275,7 +316,7 @@ MCP_PRIVATE_PORT=3001
 - `agent=sha256:<64 hex digits>` holds the SHA-256 of a token instead of the token. The caller makes a long random token, keeps it, and sends only the hash, so the token never travels. The hash itself opens nothing.
 - With `MCP_CALLER_TOKENS` empty there is no second listener. A malformed entry, a repeated name or token, a missing `MCP_PRIVATE_PORT`, or one equal to `PORT` stops the server at start; the message never quotes a token.
 
-Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page`, `immich_catalog_pick`, `immich_upload_file`, `immich_upload_ticket`, `immich_download_ticket`, `immich_move_file`, `immich_delete_file`, `immich_trash_assets` and `cleanup_media`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` and `immich_download_ticket` are the ways to the full file.
+Whatever `MCP_MODE` says, a caller is offered every read tool plus `immich_create_album`, `immich_add_to_album`, `immich_tag_assets`, `immich_picker_page`, `immich_catalog_pick`, `immich_upload_file`, `immich_upload_ticket`, `immich_download_ticket`, `immich_move_file`, `immich_delete_file`, `immich_trash_assets`, `cleanup_media`, `photos_find` and `photos_bring`, and nothing else. An image comes back at most 1600 px on the long edge and a video clip at most 720p; `immich_get_original` and `immich_download_ticket` are the ways to the full file.
 
 **Getting a file out.** `immich_get_original` puts the file inside the MCP answer, so it is capped at `MCP_VIDEO_CLIP_MAX_MB` and costs the model's context what it weighs. `immich_download_ticket` answers with an address and a command instead, and the file goes over HTTP:
 
@@ -292,6 +333,17 @@ Publish the private port on loopback or a private network, not through the Funne
 `ops/caller_key.py` does this on the machine that runs the server, for a container `docker compose` started: `status`, `add NAME --sha256 HEX` and `revoke NAME`. It edits the one line in the running project's `.env`, publishes the private listener on `127.0.0.1:3103`, recreates the container, runs `ops/verify.py`, and puts everything back if any of that fails. `ops/publish.json` is the `tailscale serve` line for that port: the tailnet only.
 
 `immich_tag_assets` needs an Immich API key with the `tag.create`, `tag.asset` and `asset.update` permissions. Tagging writes no file here, but Immich itself does: it records an asset's tags in an `.xmp` sidecar next to the original.
+
+### Claude Duet's connector
+
+claude.ai's connector form takes a URL and no header, so `duet` has a key of its own, `MCP_DUET_TOKEN` in the project's `.env`, that works on the public main listener as `?token=`. It does not need `MCP_ALLOW_QUERY_TOKEN`, which is about the main key. A call with it gets exactly a caller's tools and size caps, and its upload and download tickets use `UPLOAD_URL`. The private listener answers it 401. Removing the line and recreating the container revokes it. On the PC:
+
+```powershell
+python ops\caller_key.py duet-file $HOME\duet-connector.txt
+python ops\autodeploy.py
+```
+
+The first command makes the key if there is none and writes the connector's URL to that new file, printing neither. Add it in claude.ai as a custom connector, then delete the file.
 
 ### Who has been calling
 

@@ -38,6 +38,7 @@ jobs:
       - name: ffmpeg
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
       - name: dependencies
-        run: python -m pip install -q -r server/requirements.txt pytest
+        # door/: the browser tests drive the Chrome this runner comes with, on made-up pages
+        run: python -m pip install -q -r server/requirements.txt -r door/requirements.txt pytest
       - name: every tool registers, the clip tool cuts a rotated video with sound, the deployer and verify
         run: python -m pytest -q ops server/tests

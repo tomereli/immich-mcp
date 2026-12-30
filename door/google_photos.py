@@ -1,0 +1,353 @@
+# -*- coding: utf-8 -*-
+"""Google Photos through its own web page, in a Chrome profile that can go nowhere else.
+
+Google's API cannot search a library, so the page is asked: the address of a search is
+opened, the results are read off the page and off the answers the page itself receives,
+and a chosen original is downloaded with the page's own shortcut, Shift+D.
+
+Two things keep the browser to Google Photos. Every navigation is checked before it
+starts, and Chrome runs with a resolver that knows only Google's hosts, which also covers
+what a redirect leads to. The browser is open only while a question is answered.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import re
+import time
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
+from urllib.parse import quote, urlsplit
+
+from refused import Refused
+
+log = logging.getLogger("photos_door")
+
+LIBRARY = "photos.google.com"
+HOME = "https://" + LIBRARY + "/"
+SIGN_IN = "Google sign-in is needed in the photos browser on the PC"
+# Signed out, the library leads to a page about Google Photos on this host.
+ABOUT_HOST = "www.google.com"
+# What may be navigated to: the library, the sign-in, and where downloads come from.
+SIGN_IN_HOSTS = ("accounts.google.com", "accounts.google.co.il", "accounts.youtube.com")
+FILES = (".googleusercontent.com", ".usercontent.google.com")
+# What a page may load besides: Google's own scripts, styles and fonts.
+PARTS = ("apis.google.com", "fonts.googleapis.com", ".gstatic.com")
+
+FIND_SECONDS = 60.0
+FIRST_RESULT_SECONDS = 15.0
+QUIET_ROUNDS = 3  # scrolls that bring nothing before the results are taken to be at their end
+DOWNLOAD_START_MS = 20_000
+REMEMBERED = 2000
+
+VIDEO_KEY = "76647426"  # in an item's trailing dict when the item is a video
+_DATA = re.compile(r"AF_initDataCallback\(\{key: '[^']+',.*?data:(.*?), sideChannel: \{\}\}\);", re.S)
+_ITEM_ADDRESS = re.compile(r"/photo/([\w-]+)")
+_MONTHS = ("January February March April May June July August September October November "
+           "December").split()
+
+
+def _at(url: str, hosts: tuple) -> bool:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return (parts.scheme == "https" and port in (None, 443) and "@" not in parts.netloc
+            and any(host.endswith(h) if h.startswith(".") else host == h for h in hosts))
+
+
+def may_open(url: str) -> bool:
+    return _at(url, (LIBRARY,) + SIGN_IN_HOSTS + FILES)
+
+
+def resolver() -> str:
+    """Chrome's switch for a resolver that finds only these hosts."""
+    known = ["*" + h if h.startswith(".") else h
+             for h in (LIBRARY,) + SIGN_IN_HOSTS + FILES + PARTS]
+    return "--host-resolver-rules=" + ", ".join(["MAP * ~NOTFOUND"] + ["EXCLUDE " + h for h in known])
+
+
+def search_words(query: Optional[str], start: Optional[date], end: Optional[date]) -> str:
+    """The query with its dates as Google's search takes them: a day, a month or a year."""
+    words = [query.strip()] if query and query.strip() else []
+    if start and end and start.year == end.year:
+        when = [str(start.year)]
+        if start.month == end.month:
+            when.insert(0, _MONTHS[start.month - 1])
+            if start.day == end.day:
+                when.insert(0, str(start.day))
+        words += when
+    if not words:
+        raise Refused("With dates and no query, date_from and date_to must be in one year.")
+    return " ".join(words)
+
+
+class Item(NamedTuple):
+    taken: datetime
+    video: bool
+    picture: str  # an address: it never leaves this module
+
+    @property
+    def taken_at(self) -> str:
+        return self.taken.isoformat()
+
+
+def _item(raw: List[Any]) -> Optional[tuple]:
+    """(id, Item) for a list with the shape of a photo or a video, else None."""
+    try:
+        given, picture, taken = raw[0], raw[1][0], raw[2]
+        shift = raw[4] if len(raw) > 4 and isinstance(raw[4], int) else 0
+        if not (isinstance(given, str) and isinstance(picture, str) and isinstance(taken, int)
+                and _at(picture, FILES)):
+            return None
+        at = datetime.fromtimestamp(taken / 1000, timezone(timedelta(milliseconds=shift)))
+    except (IndexError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+    return given, Item(at, isinstance(raw[-1], dict) and VIDEO_KEY in raw[-1], picture)
+
+
+def items_of(data: Any) -> Dict[str, Item]:
+    """Every photo and video anywhere in Google's data, known by its shape: where the list
+    stands in an answer differs from one call to the next, the shape of an item does not."""
+    found: Dict[str, Item] = {}
+    waiting = [data]
+    while waiting:
+        here = waiting.pop()
+        if isinstance(here, dict):
+            waiting += reversed(list(here.values()))
+        elif isinstance(here, list):
+            item = _item(here)
+            if item:
+                found.setdefault(*item)
+            else:
+                waiting += reversed(here)
+    return found
+
+
+def _json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def data_in(text: str) -> List[Any]:
+    """The data a page carries inside it, or a batchexecute answer, whole or in chunks."""
+    found = [_json(raw) for raw in _DATA.findall(text)]
+    if text.startswith(")]}'"):
+        for chunk in map(_json, [text[4:], *text.splitlines()[1:]]):
+            for entry in chunk if isinstance(chunk, list) else []:
+                if (isinstance(entry, list) and len(entry) > 2 and entry[0] == "wrb.fr"
+                        and isinstance(entry[2], str)):
+                    found.append(_json(entry[2]))
+    return found
+
+
+class GooglePhotos:
+    def __init__(self, profile: Path, tap: Optional[Callable] = None):
+        self.profile = Path(profile)
+        self.tap = tap  # the tests answer for Google here
+        self._found: Dict[str, str] = {}  # {id: its address} for what searches returned
+        self._refused: set = set()  # hosts this browser was kept from
+
+    # ------------------------------------------------------------- the browser
+
+    def _guard(self, context: Any) -> None:
+        def refuse(url: str) -> None:
+            host = urlsplit(url).hostname or urlsplit(url).scheme or "nowhere"
+            self._refused.add(host)
+            log.warning("refused a navigation to %s", host)
+
+        def on_route(route: Any) -> None:
+            request = route.request
+            if request.is_navigation_request() and not may_open(request.url):
+                refuse(request.url)
+                return route.abort("blockedbyclient")
+            return route.fallback()
+
+        def on_request(request: Any) -> None:
+            # A redirect passes no route. The resolver stops it, and this writes it down.
+            if request.redirected_from and request.is_navigation_request() and not may_open(request.url):
+                refuse(request.url)
+
+        context.route("**/*", on_route)
+        context.on("request", on_request)
+
+    @contextmanager
+    def browser(self) -> Iterator[Any]:
+        from playwright.sync_api import Error, sync_playwright
+
+        self.profile.mkdir(parents=True, exist_ok=True)
+        self._refused.clear()
+        with sync_playwright() as p:
+            try:
+                context = p.chromium.launch_persistent_context(
+                    str(self.profile), channel="chrome", headless=True, accept_downloads=True,
+                    service_workers="block", locale="en-US",
+                    viewport={"width": 1600, "height": 2400}, args=[resolver()],
+                    chromium_sandbox=os.name == "nt", timeout=60_000)
+            except Error as exc:
+                log.warning("Chrome did not start: %s", exc)
+                raise Refused("The photos browser did not start on the PC. If its sign-in window is "
+                              "open there, close it and try again.", "browser") from None
+            try:
+                if self.tap:
+                    self.tap(context)
+                self._guard(context)  # last, so it is asked first
+                yield context
+            finally:
+                context.close()
+
+    @staticmethod
+    def _signed_in(context: Any) -> None:
+        if not any(c["name"] in ("SID", "__Secure-1PSID") for c in context.cookies(HOME)):
+            raise Refused(SIGN_IN, "sign-in")
+
+    def _still_there(self, page: Any) -> None:
+        parts = urlsplit(page.url)
+        if (parts.hostname in SIGN_IN_HOSTS or parts.path.startswith("/about")
+                or (parts.scheme == "chrome-error" and ABOUT_HOST in self._refused)):
+            raise Refused(SIGN_IN, "sign-in")
+
+    def _open(self, page: Any, url: str) -> Any:
+        from playwright.sync_api import Error
+
+        try:
+            response = page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+        except Error as exc:
+            log.warning("a page did not open: %s", exc)
+            response = None
+        self._still_there(page)
+        if response is None:
+            raise Refused("Google Photos could not be opened from the PC.", "browser")
+        return response
+
+    # ---------------------------------------------------------------- the search
+
+    def find(self, query: Optional[str], start: Optional[date], end: Optional[date],
+             most: int) -> Dict[str, Any]:
+        words = search_words(query, start, end)
+        with self.browser() as context:
+            self._signed_in(context)
+            page = context.new_page()
+            answers: List[Any] = []
+            page.on("response", lambda r: answers.append(r) if "/batchexecute" in r.url else None)
+            answers.insert(0, self._open(page, HOME + "search/" + quote(words, safe="") + "?hl=en"))
+            hits, more = self._results(page, answers, start, end, most)
+            shown = context.new_page()
+            said = [{"id": given, "taken_at": item.taken_at, "type": "video" if item.video else "photo",
+                     "picture": self._picture(shown, item)} for given, item in hits]
+        return {"hits": said, "more": more}
+
+    def _results(self, page: Any, answers: List[Any], start: Optional[date], end: Optional[date],
+                 most: int) -> tuple:
+        """The first `most` results in the page's order, and whether there may be more.
+
+        The page says which items are results, and its data says when each was taken."""
+        from playwright.sync_api import Error
+
+        known: Dict[str, Item] = {}
+        order: Dict[str, str] = {}
+        began, quiet = time.monotonic(), 0
+        while True:
+            while answers:
+                try:
+                    for given, item in items_of(data_in(answers.pop(0).text())).items():
+                        known.setdefault(given, item)
+                except Error:
+                    continue  # an answer the page no longer holds
+            before = len(order)
+            try:
+                addresses = page.eval_on_selector_all(
+                    'a[href*="/photo/"]', "all => all.map(a => a.href)")
+            except Error:  # the page is on its way elsewhere
+                addresses = []
+            for address in addresses:
+                item = _ITEM_ADDRESS.search(address)
+                if item:
+                    order.setdefault(item.group(1), address)
+            hits = [(given, known[given]) for given in order if given in known
+                    and (not start or known[given].taken.date() >= start)
+                    and (not end or known[given].taken.date() <= end)]
+            spent = time.monotonic() - began
+            quiet = 0 if len(order) > before else quiet + 1
+            out_of_time = spent > FIND_SECONDS
+            at_the_end = quiet >= QUIET_ROUNDS and (order or spent > FIRST_RESULT_SECONDS)
+            if len(hits) > most or out_of_time or at_the_end:
+                break
+            self._still_there(page)
+            page.mouse.move(800, 1200)
+            page.mouse.wheel(0, 2000)
+            page.wait_for_timeout(800)
+        self._still_there(page)
+        if order and not any(given in known for given in order):
+            raise Refused("Google Photos' page has changed: there are results, and this server can "
+                          "no longer read them.", "browser")
+        for given, _ in hits[:most]:
+            if _at(order[given], (LIBRARY,)):
+                self._found.pop(given, None)
+                self._found[given] = order[given]
+        for old in list(self._found)[:-REMEMBERED]:
+            del self._found[old]
+        return hits[:most], len(hits) > most or out_of_time
+
+    @staticmethod
+    def _picture(page: Any, item: Item) -> Optional[str]:
+        from playwright.sync_api import Error
+
+        try:
+            response = page.goto(item.picture + "=w512-h512-no", wait_until="commit", timeout=15_000)
+            if response and response.ok and response.headers.get("content-type", "").startswith("image/"):
+                return base64.b64encode(response.body()).decode("ascii")
+        except Error:
+            pass
+        return None
+
+    # -------------------------------------------------------------- the original
+
+    def fetch(self, given: str, folder: Path) -> tuple:
+        """Download one item that a search returned into `folder`: (path, file name)."""
+        from playwright.sync_api import Error, TimeoutError as Late
+
+        address = self._found.get(given)
+        if not address:
+            raise Refused("That id is not from a recent search. Call photos_find again and use the "
+                          "id it returns.")
+        with self.browser() as context:
+            self._signed_in(context)
+            page = context.new_page()
+            self._open(page, address)
+            if given not in page.url:
+                raise Refused("Google Photos did not open that item; it may be gone.")
+            try:
+                page.wait_for_load_state("load", timeout=20_000)
+            except Late:
+                pass
+            for _ in range(3):  # the shortcut does nothing until the viewer is ready
+                self._still_there(page)
+                try:
+                    with page.expect_download(timeout=DOWNLOAD_START_MS) as started:
+                        page.keyboard.press("Shift+KeyD")
+                    break
+                except Late:
+                    continue
+            else:
+                raise Refused("Google did not start the download.")
+            download = started.value
+            source = download.url.removeprefix("blob:")
+            if not may_open(source):
+                download.cancel()
+                log.warning("refused a download from %s", urlsplit(source).hostname)
+                raise Refused("The download led away from Google and was refused.")
+            path = Path(folder) / "download"
+            try:
+                download.save_as(str(path))
+            except Error:
+                raise Refused("The download from Google broke off.") from None
+            return str(path), os.path.basename(download.suggested_filename.replace("\\", "/"))
