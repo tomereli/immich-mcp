@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urlsplit
 
 from refused import Refused
 
@@ -265,13 +265,13 @@ class GooglePhotos:
             before = len(order)
             try:
                 addresses = page.eval_on_selector_all(
-                    'a[href*="/photo/"]', "all => all.map(a => a.getAttribute('href'))")
+                    'a[href*="/photo/"]', "all => all.map(a => a.href)")
             except Error:  # the page is on its way elsewhere
                 addresses = []
             for address in addresses:
                 item = _ITEM_ADDRESS.search(address)
                 if item:
-                    order.setdefault(item.group(1), urljoin(page.url, address))
+                    order.setdefault(item.group(1), address)
             hits = [(given, known[given]) for given in order if given in known
                     and (not start or known[given].taken.date() >= start)
                     and (not end or known[given].taken.date() <= end)]
