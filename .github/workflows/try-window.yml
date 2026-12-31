@@ -1,0 +1,30 @@
+# Throwaway: the sign-in window on Windows. This branch is deleted after.
+name: try-window
+on:
+  push:
+    branches: [try/sign-in-window-windows]
+permissions:
+  contents: read
+jobs:
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        what: ["", "again-1", "again-2"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: python -m pip install -q -r server/requirements.txt -r door/requirements.txt pytest
+      - if: matrix.what == ''
+        run: python -m pytest -q server/tests/test_sign_in_page.py server/tests/test_photos_door.py server/tests/test_door_apart.py
+        env: {PYTHONUTF8: "1"}
+      - if: matrix.what != ''
+        shell: bash
+        run: |
+          for n in 1 2 3 4; do python -m pytest -q -rP server/tests/test_sign_in_page.py -k phone_sized | grep -E "passed|failed|did not answer|Error"; done
+        env: {PYTHONUTF8: "1"}
