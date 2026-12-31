@@ -343,6 +343,38 @@ def test_an_answer_that_was_lost_is_told_by_its_kind_alone(said, why):
     assert google_photos._why_lost(ValueError(said)) == why
 
 
+def test_an_answer_that_chrome_does_not_keep_is_read_all_the_same(google, monkeypatch, caplog):
+    """As the PC's log told it: the page itself held no item, and Chrome, asked for the answer
+    after the page had read it, had no data. It was so for one day's search and not the next's."""
+    from playwright.sync_api import Error, Response
+
+    text = Response.text
+
+    def forgetful(response):
+        if "batchexecute" in response.url:
+            raise Error("Protocol error (Network.getResponseBody): No data found for resource "
+                        "with given identifier")
+        return text(response)
+
+    monkeypatch.setattr(Response, "text", forgetful)
+    caplog.set_level("INFO")
+    google.page = """<body style="height: 9000px"><script>
+        fetch('https://photos.google.com/_/PhotosUi/data/batchexecute?rpcids=EzkLib', {method: 'POST'})
+          .then(r => r.text()).then(t => { document.body.insertAdjacentHTML('beforeend',
+            '<a href="./search/Q2dZ/photo/%s">1</a><p>' + t.length + '</p>'); });
+        </script></body>""" % LATER
+    said = google.door.find("masha", DAY, DAY, 10)
+    assert [h["id"] for h in said["hits"]] == [LATER] and said["more"] is False
+    line = next(m for m in caplog.messages if m.startswith("results: "))
+    assert "EzkLib 0k 1/1 1 items" in line and "lost" not in line
+
+
+def test_results_that_were_not_read_are_said_to_be_missing(google):
+    google.page = PAGE.replace("</div>", '<a href="./search/Q2dZ/photo/AF1QipUnknown">?</a></div>', 1)
+    said = google.door.find("masha", DAY, DAY, 10)
+    assert len(said["hits"]) == 3 and said["more"] is True
+
+
 def test_a_hit_outside_the_dates_is_left_out(google):
     said = google.door.find("masha", dt.date(2026, 12, 19), dt.date(2026, 12, 19), 10)
     assert said["hits"] == []

@@ -175,9 +175,9 @@ def data_in(text: str) -> List[Any]:
     return found
 
 
-def told(response: Any) -> str:
+def told(url: str) -> str:
     """For the log: which call of Google's an answer is, by its code name, never its address."""
-    parts = urlsplit(response.url)
+    parts = urlsplit(url)
     if not parts.path.endswith("/batchexecute"):
         return "page"
     return re.sub(r"[^\w,]", "", ",".join(parse_qs(parts.query).get("rpcids", [])))[:40] or "batch"
@@ -202,6 +202,13 @@ def seen_file(profile: Path) -> Path:
 
 class _LedBack(Exception):
     """Google's sign-in took the page and gave the library back. It is to be opened again."""
+
+
+class Answer(NamedTuple):
+    """One of Google's answers, held here from the moment it came."""
+    name: str
+    text: str
+    lost: str  # why it could not be read, in one word
 
 
 class GooglePhotos:
@@ -360,22 +367,23 @@ class GooglePhotos:
         words = search_words(query, start, end)
         with self.browser() as context:
             page = context.new_page()
-            answers: List[Any] = []
+            answers: List[Answer] = []
             others: List[str] = []  # for the log: what else the page fetched from the library
 
             def on_response(response: Any) -> None:
                 parts = urlsplit(response.url)
-                if "/batchexecute" in response.url:
-                    answers.append(response)
-                elif parts.hostname == LIBRARY and response.request.resource_type in ("xhr", "fetch"):
+                if "/batchexecute" not in response.url and parts.hostname == LIBRARY \
+                        and response.request.resource_type in ("xhr", "fetch"):
                     name = parts.path.rsplit("/", 1)[-1]
                     others.append(name if re.fullmatch(r"[A-Za-z]{1,24}", name) else "other")
 
             page.on("response", on_response)
+            self._keep_answers(context, page, answers)
 
             def search() -> tuple:
                 answers.clear()
-                answers.insert(0, self._open(page, HOME + "search/" + quote(words, safe="") + "?hl=en"))
+                opened = self._open(page, HOME + "search/" + quote(words, safe="") + "?hl=en")
+                answers.insert(0, self._answer(opened.url, opened.text))
                 self.step(SEARCH)
                 try:
                     return self._results(page, answers, start, end, most)
@@ -389,7 +397,44 @@ class GooglePhotos:
                      "picture": self._picture(shown, item)} for given, item in hits]
         return {"hits": said, "more": more}
 
-    def _results(self, page: Any, answers: List[Any], start: Optional[date], end: Optional[date],
+    @staticmethod
+    def _answer(url: str, read: Callable[[], str]) -> Answer:
+        from playwright.sync_api import Error
+
+        try:
+            return Answer(told(url), read(), "")
+        except Error as exc:
+            return Answer(told(url), "", _why_lost(exc))
+
+    def _keep_answers(self, context: Any, page: Any, answers: List[Answer]) -> None:
+        """Reads each answer on its way to the page, which waits for it that long.
+
+        Chrome does not keep every answer that a page has read. Asked afterwards for one, it
+        may say that it has no data, and the results in it were lost, a different one each time."""
+        from playwright.sync_api import Error
+
+        chrome = context.new_cdp_session(page)
+
+        def on_paused(paused: Any) -> None:
+            given = {"requestId": paused["requestId"]}
+
+            def read() -> str:
+                got = chrome.send("Fetch.getResponseBody", given)
+                body = got["body"]
+                return base64.b64decode(body).decode("utf-8", "replace") if got["base64Encoded"] else body
+
+            if "responseStatusCode" in paused:
+                answers.append(self._answer(paused["request"]["url"], read))
+            try:
+                chrome.send("Fetch.continueRequest", given)
+            except Error:  # the page has gone
+                pass
+
+        chrome.on("Fetch.requestPaused", on_paused)
+        chrome.send("Fetch.enable", {"patterns": [
+            {"urlPattern": HOME + "*/batchexecute*", "requestStage": "Response"}]})
+
+    def _results(self, page: Any, answers: List[Answer], start: Optional[date], end: Optional[date],
                  most: int) -> tuple:
         """The first `most` results in the page's order, and whether there may be more.
 
@@ -404,15 +449,13 @@ class GooglePhotos:
             rounds += 1
             while answers:
                 answer = answers.pop(0)
-                try:
-                    text = answer.text()
-                except Error as exc:  # an answer the page no longer holds
-                    read.append("%s lost %s" % (told(answer), _why_lost(exc)))
+                if answer.lost:
+                    read.append("%s lost %s" % (answer.name, answer.lost))
                     continue
-                data = data_in(text)
+                data = data_in(answer.text)
                 items = items_of(data)
                 read.append("%s %dk %d/%d %d items" % (
-                    told(answer), len(text) // 1024, sum(d is not None for d in data), len(data), len(items)))
+                    answer.name, len(answer.text) // 1024, sum(d is not None for d in data), len(data), len(items)))
                 for given, item in items.items():
                     known.setdefault(given, item)
             before = len(order)
@@ -433,7 +476,9 @@ class GooglePhotos:
             spent = time.monotonic() - began
             quiet = 0 if len(order) > before else quiet + 1
             out_of_time = spent > FIND_SECONDS
-            at_the_end = quiet >= QUIET_ROUNDS and (order or spent > FIRST_RESULT_SECONDS)
+            unread = any(given not in known for given in order)
+            at_the_end = quiet >= QUIET_ROUNDS and (
+                (order and not unread) or spent > FIRST_RESULT_SECONDS)
             if len(hits) > most or out_of_time or at_the_end:
                 break
             self._still_there(page)
@@ -453,7 +498,7 @@ class GooglePhotos:
                 self._found[given] = order[given]
         for old in list(self._found)[:-REMEMBERED]:
             del self._found[old]
-        return hits[:most], len(hits) > most or out_of_time
+        return hits[:most], len(hits) > most or out_of_time or unread
 
     @staticmethod
     def _picture(page: Any, item: Item) -> Optional[str]:

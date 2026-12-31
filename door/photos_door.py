@@ -299,7 +299,7 @@ def _last_lines(most: int = 15) -> List[str]:
         told = (HOME_DIR / "door.log").read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
-    return [line[:200] for line in told if re.match(r"\d{4}-\d\d-\d\d ", line)][-most:]
+    return [line[:600] for line in told if re.match(r"\d{4}-\d\d-\d\d ", line)][-most:]
 
 
 def status() -> int:
