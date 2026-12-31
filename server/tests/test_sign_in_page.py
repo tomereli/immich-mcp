@@ -286,6 +286,30 @@ def watched(monkeypatch, tmp_path, places, ends=None, acts=None, **more):
     return window, chrome
 
 
+@pytest.mark.parametrize("cookies", [["SID"], ["another"], []])
+def test_signed_in_is_when_the_library_stays_open(monkeypatch, tmp_path, cookies):
+    window, chrome = watched(monkeypatch, tmp_path, [
+        ("https://accounts.google.com/v3/signin", []), ("https://photos.google.com/", cookies)])
+    assert window.state == "done" and chrome.went == []
+
+
+def test_a_library_that_leads_on_is_not_a_sign_in(monkeypatch, tmp_path):
+    window, _ = watched(monkeypatch, tmp_path, [
+        ("https://photos.google.com/", []), ("https://photos.google.com/", []),
+        ("https://accounts.google.com/v3/signin", [])] * 3, ends=12)
+    assert window.state == "closed"
+
+
+@pytest.mark.parametrize("begun, open_still", [(True, True), (False, False)])
+def test_once_he_has_begun_the_window_waits_longer(tmp_path, begun, open_still):
+    window = sp.Window(lambda address: [address], tmp_path / "profile", contextlib.nullcontext, idle=5, away=60)
+    window._looked, window._begun = sp.time.monotonic() - 30, begun
+    chrome = Chrome([("https://accounts.google.com/v3/signin", [])])
+    chrome.each = lambda looks: window._stop.set()
+    window._stop.wait = lambda seconds=None: window._stop.is_set()
+    assert window._watch(chrome) is False and bool(chrome.looks) is open_still
+
+
 def test_signed_in_is_when_the_library_opens_with_googles_cookie(monkeypatch, tmp_path):
     window, chrome = watched(monkeypatch, tmp_path, [
         ("https://accounts.google.com/v3/signin", []), ("https://accounts.google.com/x", ["SID"]),

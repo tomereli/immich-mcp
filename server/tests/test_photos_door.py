@@ -234,23 +234,26 @@ if os.environ.get("CI"):
     import playwright  # noqa: F401 - CI installs it; there these tests must run
 
 
+TO_SIGN_IN = "<script>location.href='https://accounts.google.com/v3/signin'</script>"
+
+
 class Google:
     """Answers for Google inside the browser, behind the door's own guard."""
 
     def __init__(self):
         self.signed_in = True
+        self.missing = ""
         self.asked: list[str] = []
         self.page = PAGE
 
     def tap(self, context):
-        if self.signed_in:
-            context.add_cookies([{"name": "SID", "value": "x", "domain": ".google.com", "path": "/",
-                                  "secure": True}])
         context.route("**/*", self.answer)
 
     def answer(self, route):
         url = route.request.url
         self.asked.append(url)
+        if not self.signed_in and "photos.google.com" in url:
+            return route.fulfill(content_type="text/html", body=TO_SIGN_IN)
         if "/search/" in url and "/photo/" not in url:
             return route.fulfill(content_type="text/html", body=self.page)
         if "batchexecute" in url:
@@ -268,6 +271,8 @@ class Google:
             buf = Path(self.tmp / "thumb.jpg")
             Image.new("RGB", (40, 30), "blue").save(buf)
             return route.fulfill(content_type="image/jpeg", body=buf.read_bytes())
+        if self.missing and self.missing in url:
+            return route.abort("namenotresolved")
         if url.startswith("https://accounts.google.com/"):
             return route.fulfill(content_type="text/html", body="Sign in")
         return route.abort()
@@ -331,19 +336,30 @@ def test_only_the_sign_in_window_finds_what_the_sign_in_needs_besides():
     assert window.startswith(search) and "MAP * ~NOTFOUND" in window
 
 
-def test_signed_out_says_to_sign_in_before_anything_is_opened(google):
+def test_signed_out_is_when_the_library_leads_to_the_sign_in(google, caplog):
+    caplog.set_level("INFO")
     google.signed_in = False
     google.door.seen.touch()
     with pytest.raises(Refused, match="^Google Photos is not signed in on the PC$"):
         google.door.find("masha", None, None, 5)
-    assert google.asked == [] and not google.door.seen.exists()
-
-
-def test_a_page_that_leads_to_sign_in_says_so_too(google):
-    google.page = "<script>location.href='https://accounts.google.com/v3/signin'</script>"
-    with pytest.raises(Refused, match="not signed in"):
-        google.door.find("masha", None, None, 5)
     assert not google.door.seen.exists()
+    assert "the library led to accounts.google.com" in caplog.text
+
+
+def test_a_host_that_a_page_misses_is_logged_once_and_by_its_name(google, caplog):
+    caplog.set_level("INFO")
+    google.page = PAGE + "".join('<img src="https://pictures.example/%d?SECRET">' % n for n in (1, 2))
+    google.missing = "pictures.example"
+    assert google.door.find("masha", DAY, DAY, 10)["hits"]
+    assert caplog.text.count("not found here: pictures.example") == 1 and "SECRET" not in caplog.text
+
+
+def test_the_end_of_the_log_is_told_in_whole_lines(monkeypatch, tmp_path):
+    monkeypatch.setattr(photos_door, "HOME_DIR", tmp_path)
+    assert photos_door._last_lines() == []
+    (tmp_path / "door.log").write_text("".join(
+        "2026-12-31 13:00:%02d,000 INFO line %d\n  its trace\n" % (n, n) for n in range(20)))
+    assert photos_door._last_lines(2) == ["2026-12-31 13:00:%d,000 INFO line %d" % (n, n) for n in (18, 19)]
 
 
 def test_results_that_cannot_be_read_are_an_error_and_not_an_empty_answer(google):

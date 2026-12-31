@@ -161,7 +161,7 @@ python ops\autodeploy.py
 **Signing in from a phone.** `python door\photos_door.py sign-in-page` has the running door show that window on a page, at the phone's size and with the phone's keyboard:
 
 - It is at `https://<this PC on the tailnet>:8455`, by `tailscale serve` and never Funnel, and it opens only on a phone or tablet of the PC's owner. Tailscale says whose the caller is; another person, a tag or another computer gets a 403.
-- It is up for 12 hours at most, and goes down when he has signed in. Chrome opens when the phone looks, and closes five minutes after nobody does. Searches wait or answer "not signed in" meanwhile. A deploy restarts the door, which takes the page down.
+- It is up for 12 hours at most, and goes down when he has signed in. Chrome opens when the phone looks, and closes five minutes after nobody does, or twenty once he has begun, for the approval that Google may ask for in another app. He is signed in when the library itself stays open. Searches wait or answer "not signed in" meanwhile. A deploy restarts the door, which takes the page down.
 - What is typed goes from the phone to that Chrome. It is not logged, kept or returned, and neither is a picture of the window. While the window is open, Chrome takes DevTools connections on a random port of `127.0.0.1`, so a program that already runs on the PC could look in.
 - Nothing disguises the window. Google may refuse a sign-in in it, and then `status` still says "open" and the log says that Google refused.
 - `python door\photos_door.py status` says how it stands, in fixed words. A window that fails says why there.
