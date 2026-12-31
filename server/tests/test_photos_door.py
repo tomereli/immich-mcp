@@ -313,6 +313,36 @@ def test_a_search_reads_the_results_and_scrolls_for_more(google):
     assert any("/search/masha%2018%20December%202026" in u for u in google.asked)
 
 
+def test_the_log_tells_what_a_search_read_and_nothing_of_the_photos(google, caplog):
+    caplog.set_level("INFO")
+    google.door.find("masha", DAY, DAY, 10)
+    line = next(m for m in caplog.messages if m.startswith("results: "))
+    assert line.startswith("results: 3 on the page, 3 of them read, 3 in the dates, in ")
+    assert "answers: page 1k 2/2 2 items; EzkLib 0k 1/1 1 items" in line
+    for private in ("masha", "AF1Qip", "http", "googleusercontent", "dedup", "Dec 18"):
+        assert private not in caplog.text
+
+
+def test_the_log_tells_a_search_that_could_not_be_read(google, caplog):
+    caplog.set_level("INFO")
+    google.page = '<a href="./search/Q2dZ/photo/AF1QipUnknown">x</a>'
+    with pytest.raises(Refused, match="page has changed"):
+        google.door.find("masha", None, None, 5)
+    line = next(m for m in caplog.messages if m.startswith("results: "))
+    assert line.startswith("results: 1 on the page, 0 of them read") and "answers: page 0k 0/0 0 items" in line
+    assert "AF1Qip" not in caplog.text and "masha" not in caplog.text
+
+
+@pytest.mark.parametrize("said, why", [
+    ("Protocol error (Network.getResponseBody): Request content was evicted from inspector cache "
+     "https://photos.google.com/search/secret", "evicted"),
+    ("No resource with given identifier found", "No resource"),
+    ("something about https://photos.google.com/search/secret", "ValueError"),
+])
+def test_an_answer_that_was_lost_is_told_by_its_kind_alone(said, why):
+    assert google_photos._why_lost(ValueError(said)) == why
+
+
 def test_a_hit_outside_the_dates_is_left_out(google):
     said = google.door.find("masha", dt.date(2026, 12, 19), dt.date(2026, 12, 19), 10)
     assert said["hits"] == []

@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from refused import Refused
 
@@ -173,6 +173,21 @@ def data_in(text: str) -> List[Any]:
                         and isinstance(entry[2], str)):
                     found.append(_json(entry[2]))
     return found
+
+
+def told(response: Any) -> str:
+    """For the log: which call of Google's an answer is, by its code name, never its address."""
+    parts = urlsplit(response.url)
+    if not parts.path.endswith("/batchexecute"):
+        return "page"
+    return re.sub(r"[^\w,]", "", ",".join(parse_qs(parts.query).get("rpcids", [])))[:40] or "batch"
+
+
+def _why_lost(exc: Exception) -> str:
+    """The kind of a failed read. Only the words known here: an error's own may hold an address."""
+    said = str(exc)
+    return next((word for word in ("evicted", "No resource", "No data", "redirect", "closed")
+                 if word in said), type(exc).__name__)
 
 
 def _without_a_screen() -> List[str]:
@@ -346,13 +361,27 @@ class GooglePhotos:
         with self.browser() as context:
             page = context.new_page()
             answers: List[Any] = []
-            page.on("response", lambda r: answers.append(r) if "/batchexecute" in r.url else None)
+            others: List[str] = []  # for the log: what else the page fetched from the library
+
+            def on_response(response: Any) -> None:
+                parts = urlsplit(response.url)
+                if "/batchexecute" in response.url:
+                    answers.append(response)
+                elif parts.hostname == LIBRARY and response.request.resource_type in ("xhr", "fetch"):
+                    name = parts.path.rsplit("/", 1)[-1]
+                    others.append(name if re.fullmatch(r"[A-Za-z]{1,24}", name) else "other")
+
+            page.on("response", on_response)
 
             def search() -> tuple:
                 answers.clear()
                 answers.insert(0, self._open(page, HOME + "search/" + quote(words, safe="") + "?hl=en"))
                 self.step(SEARCH)
-                return self._results(page, answers, start, end, most)
+                try:
+                    return self._results(page, answers, start, end, most)
+                finally:
+                    if others:
+                        log.info("the page also fetched: %s", " ".join(sorted(set(others))[:12]))
 
             hits, more = self._twice(page, search)
             shown = context.new_page()
@@ -369,14 +398,23 @@ class GooglePhotos:
 
         known: Dict[str, Item] = {}
         order: Dict[str, str] = {}
-        began, quiet = time.monotonic(), 0
+        read: List[str] = []  # for the log: each answer, by its size and what was found in it
+        began, quiet, rounds = time.monotonic(), 0, 0
         while True:
+            rounds += 1
             while answers:
+                answer = answers.pop(0)
                 try:
-                    for given, item in items_of(data_in(answers.pop(0).text())).items():
-                        known.setdefault(given, item)
-                except Error:
-                    continue  # an answer the page no longer holds
+                    text = answer.text()
+                except Error as exc:  # an answer the page no longer holds
+                    read.append("%s lost %s" % (told(answer), _why_lost(exc)))
+                    continue
+                data = data_in(text)
+                items = items_of(data)
+                read.append("%s %dk %d/%d %d items" % (
+                    told(answer), len(text) // 1024, sum(d is not None for d in data), len(data), len(items)))
+                for given, item in items.items():
+                    known.setdefault(given, item)
             before = len(order)
             try:
                 addresses = page.eval_on_selector_all(
@@ -402,6 +440,9 @@ class GooglePhotos:
             page.mouse.move(800, 1200)
             page.mouse.wheel(0, 2000)
             page.wait_for_timeout(800)
+        log.info("results: %d on the page, %d of them read, %d in the dates, in %d rounds of %.1f s; "
+                 "answers: %s", len(order), sum(given in known for given in order), len(hits), rounds,
+                 spent, "; ".join(read[:12]) + ("; and %d more" % (len(read) - 12) if read[12:] else ""))
         self._still_there(page)
         if order and not any(given in known for given in order):
             raise Refused("Google Photos' page has changed: there are results, and this server can "
