@@ -43,6 +43,7 @@ LINGER = 120.0   # seconds the page stays to say that he is signed in
 KNOWN = 600.0    # seconds a phone is known before tailscale is asked again
 WAIT = 8.0       # seconds a look waits for something new
 LONGEST = 1000   # characters in one field
+LEADS = 3        # times he is led to the library, before it is back to the sign-in
 HTML = Path(__file__).with_name("sign_in_page.html")
 
 
@@ -153,6 +154,7 @@ class Window:
         self._chrome: Optional[HisChrome] = None
         self._thread: Optional[threading.Thread] = None
         self._looked = 0.0
+        self._acted = False  # he did something since the page was last taken elsewhere
 
     def open(self) -> None:
         with self._turn:
@@ -217,12 +219,21 @@ class Window:
             if "/signin/rejected" in at.path and not told:
                 told = True
                 log.warning("sign-in page: Google refused this window")
+            if at.scheme in ("", "about"):  # not opened yet
+                continue
             if at.hostname in SIGN_IN_HOSTS or not has & {"SID", "__Secure-1PSID"}:
                 continue
-            if (at.hostname == library and not at.path.startswith("/about")) or led >= 3:
+            if at.hostname == library and not at.path.startswith("/about"):
                 return True
-            led += 1  # signed in, and led to a page this Chrome does not find
-            chrome.go(self.home)
+            # Not the sign-in and not the library: a last page that this Chrome does not find, or
+            # a cookie that Google no longer takes. Only the library tells which.
+            if led > LEADS:
+                if not self._acted:
+                    continue
+                led = 0
+            led += 1
+            self._acted = False
+            chrome.go(self.home if led <= LEADS else self.address)
             self._stop.wait(3)
         return False
 
@@ -266,6 +277,7 @@ class Window:
             return False
         if key:
             chrome.key(key)
+        self._acted = True
         return True
 
 

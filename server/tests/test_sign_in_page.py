@@ -248,8 +248,14 @@ class Chrome:
 
     def __init__(self, places):
         self.places, self.went, self.closed = list(places), [], False
+        self.looks, self.each = 0, lambda looks: None
+
+    def tap(self, x, y):
+        pass
 
     def fields(self):
+        self.looks += 1
+        self.each(self.looks)
         self.at, self.names = self.places.pop(0) if len(self.places) > 1 else self.places[0]
         if not self.at:
             raise his_chrome.Broken("Chrome did not answer")
@@ -265,11 +271,14 @@ class Chrome:
         self.closed = True
 
 
-def watched(monkeypatch, tmp_path, places, **more):
+def watched(monkeypatch, tmp_path, places, ends=None, acts=None, **more):
+    """The window after its watch: ended at look `ends`, and tapped by him at look `acts`."""
     chrome = Chrome(places)
     monkeypatch.setattr(sp, "HisChrome", lambda command: chrome)
     window = sp.Window(lambda address: [address], tmp_path / "profile", contextlib.nullcontext, **more)
     (tmp_path / "signed-in").touch()
+    chrome.each = lambda looks: (looks == ends and window._stop.set(),
+                                 looks == acts and window.act({"do": "tap", "x": 1, "y": 1}))
     window._stop.wait = lambda seconds=None: window._stop.is_set()
     window.open()
     window._thread.join(20)
@@ -289,6 +298,28 @@ def test_a_last_page_that_this_chrome_does_not_find_leads_on_to_the_library(monk
     window, chrome = watched(monkeypatch, tmp_path, [
         ("chrome-error://chromewebdata/", ["SID"]), ("https://photos.google.com/", ["SID"])])
     assert window.state == "done" and chrome.went == [sp.HOME]
+
+
+ABOUT = ("https://www.google.com/photos/about/", ["SID"])
+
+
+def test_a_page_that_has_not_opened_yet_is_waited_for(monkeypatch, tmp_path):
+    window, chrome = watched(monkeypatch, tmp_path, [
+        ("about:blank", ["SID"])] * 5 + [("https://accounts.google.com/v3/signin", ["SID"])], ends=12)
+    assert chrome.went == [] and window.state == "closed"
+
+
+def test_a_cookie_that_google_no_longer_takes_is_not_a_sign_in(monkeypatch, tmp_path):
+    window, chrome = watched(monkeypatch, tmp_path, [ABOUT], ends=30)
+    assert window.state == "closed" and not window.done.is_set() and not (tmp_path / "signed-in").exists()
+    assert chrome.went == [sp.HOME] * 3 + [sp.SIGN_IN_PAGE]  # and then the page is his
+
+
+def test_after_such_a_cookie_he_can_still_sign_in(monkeypatch, tmp_path):
+    window, chrome = watched(monkeypatch, tmp_path, [ABOUT] * 4 + [
+        ("https://accounts.google.com/v3/signin", ["SID"])] * 3 + [
+        ("chrome-error://chromewebdata/", ["SID"]), ("https://photos.google.com/", ["SID"])], acts=6)
+    assert window.state == "done" and chrome.went == [sp.HOME] * 3 + [sp.SIGN_IN_PAGE, sp.HOME]
 
 
 def test_a_question_without_an_answer_does_not_end_the_window(monkeypatch, tmp_path):
