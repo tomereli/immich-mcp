@@ -251,6 +251,8 @@ class Chrome:
 
     def fields(self):
         self.at, self.names = self.places.pop(0) if len(self.places) > 1 else self.places[0]
+        if not self.at:
+            raise his_chrome.Broken("Chrome did not answer")
         return {"at": self.at, "fields": []}
 
     def cookies(self, url):
@@ -287,6 +289,13 @@ def test_a_last_page_that_this_chrome_does_not_find_leads_on_to_the_library(monk
     window, chrome = watched(monkeypatch, tmp_path, [
         ("chrome-error://chromewebdata/", ["SID"]), ("https://photos.google.com/", ["SID"])])
     assert window.state == "done" and chrome.went == [sp.HOME]
+
+
+def test_a_question_without_an_answer_does_not_end_the_window(monkeypatch, tmp_path):
+    window, _ = watched(monkeypatch, tmp_path, [("", [])] * 4 + [("https://photos.google.com/", ["SID"])])
+    assert window.state == "done"
+    window, _ = watched(monkeypatch, tmp_path, [("", [])])
+    assert window.state == "failed" and window.why == "Chrome did not answer"
 
 
 def test_a_window_nobody_looks_at_closes_and_opens_again(monkeypatch, tmp_path):
@@ -443,6 +452,10 @@ def test_what_he_does_reaches_the_window(fake_google, tmp_path):
         while not FakeGoogle.given and time.monotonic() < until:
             time.sleep(0.1)
         assert FakeGoogle.given == ["a@b"]
+        chrome._page.close()  # as after a question without an answer
+        assert chrome.fields()["fields"][0]["w"] == 300 and len(chrome.picture()) > 1000
+        shown = chrome._ask("Runtime.evaluate", expression="innerWidth", returnByValue=True)
+        assert shown["result"]["value"] == 390
         with pytest.raises(his_chrome.Broken) as said:
             chrome._page.ask("Input.nothing", text="SECRET")
         assert "SECRET" not in str(said.value)

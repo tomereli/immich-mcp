@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 START_SECONDS = 60.0
 CALL_SECONDS = 20.0
+PICTURE_SECONDS = 5.0  # Chrome drops a picture asked for just as the page gives way to another site's
 KEYS = {"Enter": (13, "\r"), "Backspace": (8, ""), "Tab": (9, "")}
 
 # The fields a person can type in now, and where. Never what is in them. Without a blinking
@@ -56,6 +57,7 @@ class _Wire:
     def __init__(self, address: str):
         parts = urlsplit(address)
         self._one = threading.Lock()
+        self.gone = False
         self._last = 0
         self._left = b""
         self._socket = socket.create_connection((parts.hostname, parts.port), timeout=CALL_SECONDS)
@@ -72,6 +74,7 @@ class _Wire:
     def _more(self) -> None:
         got = self._socket.recv(1 << 16)
         if not got:
+            self.gone = True
             raise Broken("the Chrome window is gone")
         self._left += got
 
@@ -105,6 +108,7 @@ class _Wire:
             body = self._take(size)
             kind = first & 0x0F
             if kind == 8:
+                self.gone = True
                 raise Broken("the Chrome window is gone")
             if kind == 9:
                 self._send(10, body)
@@ -113,11 +117,12 @@ class _Wire:
                 if first & 0x80:
                     return said
 
-    def ask(self, method: str, **params: Any) -> Dict[str, Any]:
+    def ask(self, method: str, seconds: float = CALL_SECONDS, **params: Any) -> Dict[str, Any]:
         with self._one:
             self._last += 1
-            until = time.monotonic() + CALL_SECONDS
+            until = time.monotonic() + seconds
             try:
+                self._socket.settimeout(seconds)
                 self._send(1, json.dumps({"id": self._last, "method": method, "params": params}).encode())
                 while time.monotonic() < until:
                     said = json.loads(self._message())
@@ -127,10 +132,15 @@ class _Wire:
                         return said.get("result") or {}
             except (OSError, ValueError):
                 pass
-            self.close()  # an answer that comes late would be read as the next one's
+            except Broken:
+                if self.gone:
+                    self.close()
+                raise
+            self.close()  # it may have stopped in the middle of an answer
             raise Broken("Chrome did not answer %s" % method) from None
 
     def close(self) -> None:
+        self.gone = True
         self._socket.close()
 
 
@@ -158,6 +168,7 @@ class HisChrome:
 
     def __init__(self, args: List[str]):
         self._size: tuple = ()
+        self._renew = threading.Lock()
         port = _free_port()
         self._url = "http://127.0.0.1:%d/json/" % port
         self._process = subprocess.Popen(
@@ -168,11 +179,30 @@ class HisChrome:
                     "--hide-crash-restore-bubble", "--window-size=560,960"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            self._page = _Wire(self._address(START_SECONDS))
-            self._page.ask("Emulation.setFocusEmulationEnabled", enabled=True)
+            self._connect(START_SECONDS)
         except BaseException:
             self.close()
             raise
+
+    def _connect(self, seconds: float) -> None:
+        self._page = _Wire(self._address(seconds))
+        self._page.ask("Emulation.setFocusEmulationEnabled", enabled=True)
+        if self._size:
+            self._show_at(*self._size)
+
+    def _ask(self, method: str, **params: Any) -> Dict[str, Any]:
+        """Over a new connection to the same window, when the last one had no answer. What had
+        none is not asked again here: a tap that did arrive would be made twice."""
+        with self._renew:
+            if self._page.gone:
+                if self._process.poll() is not None:
+                    raise Broken("the Chrome window is gone")
+                self._connect(5)
+        return self._page.ask(method, **params)
+
+    def _show_at(self, width: int, height: int) -> None:
+        self._page.ask("Emulation.setDeviceMetricsOverride", width=width, height=height,
+                       deviceScaleFactor=2, mobile=False)
 
     def _json(self, name: str) -> Any:
         # Straight to this machine, whatever proxy it has.
@@ -195,55 +225,55 @@ class HisChrome:
 
     def size(self, width: int, height: int) -> None:
         if (width, height) != self._size:
-            self._page.ask("Emulation.setDeviceMetricsOverride", width=width, height=height,
-                           deviceScaleFactor=2, mobile=False)
+            self._ask("Page.getFrameTree")  # any question: a connection that is gone is renewed first
+            self._show_at(width, height)
             self._size = (width, height)
 
     def fields(self) -> Dict[str, Any]:
         """{"at": its address, "fields": where one can type}, read apart from the page's own scripts."""
-        frame = self._page.ask("Page.getFrameTree")["frameTree"]["frame"]["id"]
-        world = self._page.ask("Page.createIsolatedWorld", frameId=frame, worldName="door")["executionContextId"]
-        said = self._page.ask("Runtime.evaluate", expression=FIELDS, contextId=world, returnByValue=True)
+        frame = self._ask("Page.getFrameTree")["frameTree"]["frame"]["id"]
+        world = self._ask("Page.createIsolatedWorld", frameId=frame, worldName="door")["executionContextId"]
+        said = self._ask("Runtime.evaluate", expression=FIELDS, contextId=world, returnByValue=True)
         value = said.get("result", {}).get("value")
         return value if isinstance(value, dict) else {"at": "", "fields": []}
 
     def picture(self) -> str:
-        return self._page.ask("Page.captureScreenshot", format="jpeg", quality=70)["data"]
+        return self._ask("Page.captureScreenshot", seconds=PICTURE_SECONDS, format="jpeg", quality=70)["data"]
 
     def cookies(self, url: str) -> set:
         """The names of the cookies that go to `url`, and nothing else of them."""
-        return {c["name"] for c in self._page.ask("Network.getCookies", urls=[url])["cookies"]}
+        return {c["name"] for c in self._ask("Network.getCookies", urls=[url])["cookies"]}
 
     # ------------------------------------------------------------------ what he does
 
     def go(self, url: str) -> None:
-        self._page.ask("Page.navigate", url=url)
+        self._ask("Page.navigate", url=url)
 
     def tap(self, x: float, y: float) -> None:
         for kind, held in (("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)):
-            self._page.ask("Input.dispatchMouseEvent", type=kind, x=x, y=y, buttons=held,
+            self._ask("Input.dispatchMouseEvent", type=kind, x=x, y=y, buttons=held,
                            button="none" if kind == "mouseMoved" else "left",
                            clickCount=0 if kind == "mouseMoved" else 1)
 
     def scroll(self, x: float, y: float, down: float) -> None:
-        self._page.ask("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=0, deltaY=down)
+        self._ask("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=0, deltaY=down)
 
     def key(self, name: str) -> None:
         code, text = KEYS[name]
         about = {"key": name, "code": name, "windowsVirtualKeyCode": code}
-        self._page.ask("Input.dispatchKeyEvent", type="keyDown" if text else "rawKeyDown",
+        self._ask("Input.dispatchKeyEvent", type="keyDown" if text else "rawKeyDown",
                        **about, **({"text": text} if text else {}))
-        self._page.ask("Input.dispatchKeyEvent", type="keyUp", **about)
+        self._ask("Input.dispatchKeyEvent", type="keyUp", **about)
 
     def write(self, text: str) -> None:
-        self._page.ask("Input.insertText", text=text)
+        self._ask("Input.insertText", text=text)
 
     def fill(self, x: float, y: float, text: str) -> None:
         """`text` in place of what is in the field at that point."""
         self.tap(x, y)
-        self._page.ask("Input.dispatchKeyEvent", type="rawKeyDown", key="a", code="KeyA",
+        self._ask("Input.dispatchKeyEvent", type="rawKeyDown", key="a", code="KeyA",
                        windowsVirtualKeyCode=65, commands=["selectAll"])
-        self._page.ask("Input.dispatchKeyEvent", type="keyUp", key="a", code="KeyA", windowsVirtualKeyCode=65)
+        self._ask("Input.dispatchKeyEvent", type="keyUp", key="a", code="KeyA", windowsVirtualKeyCode=65)
         if text:
             self.write(text)
         else:

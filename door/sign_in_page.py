@@ -201,16 +201,23 @@ class Window:
             log.warning("sign-in page: failed: %s", self.why)
 
     def _watch(self, chrome: HisChrome) -> bool:
-        led, told = 0, False
+        led, told, missed = 0, False, 0
         library = urlsplit(self.home).hostname
         while not self._stop.wait(1):
             if time.monotonic() - self._looked > self.idle:
                 return False
-            at = urlsplit(chrome.fields()["at"])
+            try:
+                at, has = urlsplit(chrome.fields()["at"]), chrome.cookies(self.home)
+                missed = 0
+            except Broken:  # between two pages Chrome may leave a question without an answer
+                missed += 1
+                if missed > 4:
+                    raise
+                continue
             if "/signin/rejected" in at.path and not told:
                 told = True
                 log.warning("sign-in page: Google refused this window")
-            if at.hostname in SIGN_IN_HOSTS or not chrome.cookies(self.home) & {"SID", "__Secure-1PSID"}:
+            if at.hostname in SIGN_IN_HOSTS or not has & {"SID", "__Secure-1PSID"}:
                 continue
             if (at.hostname == library and not at.path.startswith("/about")) or led >= 3:
                 return True
