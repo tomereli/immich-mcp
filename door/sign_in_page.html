@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="robots" content="noindex">
+<title>כניסה ל-Google</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: #fff; color: #1f1f1f; font: 16px/1.5 -apple-system, system-ui, sans-serif; }
+  #window { position: relative; direction: ltr; overflow: hidden; touch-action: manipulation; }
+  #window img { display: block; width: 100%; height: 100%; -webkit-user-select: none; user-select: none;
+                -webkit-touch-callout: none; pointer-events: none; }
+  /* A real field over each one in the picture. Clear until he types, so what Google shows is seen. */
+  #window input { position: absolute; margin: 0; padding: 0 6px; border: 0; border-radius: 4px; outline-offset: 2px;
+                  background: transparent; color: transparent; caret-color: #0b57d0; font-size: 17px; }
+  #window input.typed { background: #fff; color: #1f1f1f; }
+  #bar { display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 12px; border-top: 1px solid #ddd; }
+  #host { flex: 1; direction: ltr; text-align: right; color: #444; font-size: 13px; overflow: hidden;
+          text-overflow: ellipsis; white-space: nowrap; }
+  button { min-height: 36px; padding: 0 14px; border: 1px solid #aaa; border-radius: 18px; background: #fff;
+           color: inherit; font: inherit; font-size: 14px; }
+  #free { display: none; gap: 8px; padding: 8px 12px; }
+  #free input { flex: 1; min-width: 0; height: 40px; padding: 0 10px; font-size: 16px; direction: ltr;
+                border: 1px solid #888; border-radius: 8px; }
+  #say { padding: 28vh 28px 0; text-align: center; font-size: 19px; white-space: pre-line; }
+  #say button { margin-top: 20px; font-size: 17px; }
+  #note { padding: 0 14px 14px; color: #555; font-size: 13px; }
+</style>
+<div id="say">פותח את החלון של Google במחשב…</div>
+<div id="all" hidden>
+  <div id="window"><img id="picture" alt="חלון הכניסה של Google"></div>
+  <div id="bar">
+    <span id="host"></span>
+    <button id="write">הקלדה</button>
+    <button id="again">מהתחלה</button>
+  </div>
+  <form id="free" autocomplete="off">
+    <input id="text" aria-label="טקסט לשדה המסומן" autocapitalize="none" autocorrect="off" spellcheck="false">
+    <button>שליחה</button>
+  </form>
+  <div id="note">אם Google מציע מפתח גישה (passkey), בוחרים „דרך אחרת" ונכנסים עם הסיסמה.</div>
+</div>
+<script nonce="{{token}}">
+const token = "{{token}}", $ = id => document.getElementById(id);
+const size = { w: innerWidth, h: Math.max(innerHeight - 48, 320) };
+const view = $("window"), fields = [];
+let mark = "", line = Promise.resolve(), over = false;
+view.style.height = size.h + "px";
+
+const pause = ms => new Promise(done => setTimeout(done, ms));
+function say(text, button) {
+  $("all").hidden = true; $("say").hidden = false; $("say").textContent = text;
+  if (!button) return;
+  const b = document.createElement("button");
+  b.textContent = button.text; b.onclick = button.press;
+  $("say").append(document.createElement("br"), b);
+}
+
+// One after the other, in the order of his touches.
+function send(what) {
+  line = line.then(async () => {
+    try {
+      const said = await fetch("/act", { method: "POST", body: JSON.stringify(what),
+        headers: { "Content-Type": "application/json", "X-Token": token } });
+      if (said.status == 409) location.reload();
+    } catch (e) {}  // not sent again: a tap that did arrive would be made twice
+  });
+  return line;
+}
+
+function put(field, enter) {
+  const typed = field.classList.contains("typed");
+  if (typed) send({ do: "fill", x: field.at.x, y: field.at.y, text: field.value, ...(enter ? { key: "Enter" } : {}) });
+  else if (enter) send({ do: "key", key: "Enter" });
+  field.value = ""; field.classList.remove("typed");
+}
+const putAll = () => fields.forEach(f => f.classList.contains("typed") && put(f));
+
+function newField() {
+  const f = document.createElement("input");
+  f.autocapitalize = "none"; f.spellcheck = false; f.enterKeyHint = "go";
+  f.setAttribute("autocorrect", "off");
+  f.oninput = () => f.classList.add("typed");
+  f.onkeydown = e => { if (e.key == "Enter" && !e.isComposing) { e.preventDefault(); put(f, true); f.blur(); } };
+  view.append(f); fields.push(f);
+  return f;
+}
+
+function place(found) {
+  found.forEach((at, n) => {
+    const f = fields[n] || newField(), code = at.kind == "tel" || at.kind == "number" || at.mode == "numeric";
+    const kind = at.kind == "password" ? "password" : at.kind == "email" ? "email" : "text";
+    if (f.type != kind || f.code != code) {
+      f.type = kind; f.code = code; f.value = ""; f.classList.remove("typed");
+      f.inputMode = code ? "numeric" : "";
+      f.autocomplete = kind == "password" ? "current-password" : code ? "one-time-code" : "username";
+      f.setAttribute("aria-label", kind == "password" ? "סיסמה" : code ? "קוד" : "שדה טקסט");
+    }
+    f.at = { x: at.x + at.w / 2, y: at.y + at.h / 2 };
+    Object.assign(f.style, { left: at.x + "px", top: at.y + "px", width: at.w + "px", height: at.h + "px" });
+  });
+  while (fields.length > found.length) fields.pop().remove();
+}
+
+function show(said) {
+  mark = said.mark;
+  if (said.state == "open") {
+    $("say").hidden = true; $("all").hidden = false;
+    $("picture").src = "data:image/jpeg;base64," + said.picture;
+    $("host").textContent = said.host;
+    return place(said.fields);
+  }
+  if (said.state == "done") { over = true; return say("נכנסת ל-Google.\nאפשר לסגור את הדף."); }
+  if (said.state == "failed") return say("החלון במחשב לא נפתח.", { text: "לנסות שוב", press: () => send({ do: "again" }) });
+  say(said.state == "saving" ? "נכנסת. שומר במחשב…" : "פותח את החלון של Google במחשב…");
+}
+
+(async () => {
+  while (!over) {
+    try {
+      const said = await fetch(`/look?w=${size.w}&h=${size.h}&after=${mark}`, { headers: { "X-Token": token }, cache: "no-store" });
+      if (said.status == 409) return location.reload();
+      if (said.status == 403) return say("הדף נפתח רק בטלפון של בעל המחשב.");
+      if (said.ok) show(await said.json()); else await pause(1500);
+    } catch (e) { $("host").textContent = "אין קשר למחשב, מנסה שוב…"; await pause(1500); }
+  }
+})();
+
+// A tap goes where the finger was, a drag scrolls.
+let from = null;
+const typing = () => fields.includes(document.activeElement);
+view.addEventListener("touchstart", e => {
+  from = e.touches.length == 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY, sent: 0 } : null;
+}, { passive: true });
+view.addEventListener("touchmove", e => {
+  if (!from || typing()) return;  // with the keyboard up the page itself has to move
+  e.preventDefault();
+  from.down = from.y - e.touches[0].clientY;
+}, { passive: false });
+view.addEventListener("touchend", () => {
+  if (from && Math.abs(from.down || 0) > 10) {
+    const r = view.getBoundingClientRect();
+    send({ do: "scroll", x: from.x - r.left, y: from.y - r.top, down: from.down * 1.5 });
+  }
+  from = null;
+});
+view.addEventListener("click", e => {
+  if (fields.includes(e.target)) return;
+  const r = view.getBoundingClientRect(), at = { x: e.clientX - r.left, y: e.clientY - r.top };
+  if (typing()) document.activeElement.blur();
+  putAll();
+  send({ do: "tap", ...at });
+});
+$("again").onclick = () => { place([]); send({ do: "again" }); };
+$("write").onclick = () => { $("free").style.display = "flex"; $("text").focus(); };
+$("free").onsubmit = e => {
+  e.preventDefault();
+  if ($("text").value) send({ do: "write", text: $("text").value });
+  $("text").value = "";
+};
+</script>
+</html>
