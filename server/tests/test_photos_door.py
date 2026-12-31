@@ -382,23 +382,14 @@ def test_the_log_names_the_session_cookies_and_not_what_is_in_them(google, caplo
     google.door.tap = with_cookies
     with pytest.raises(Refused):
         google.door.find("masha", None, None, 5)
-<<<<<<< HEAD
-    assert ("its session cookies: SID __Secure-1PSIDTS, of 3 cookies; that outlast Chrome: "
-            "__Secure-1PSIDTS, of 1 cookies") in caplog.text
-=======
     for when in ("opens", "closes"):
         assert ("Chrome %s with session cookies: SID __Secure-1PSIDTS, of 3 cookies; that outlast "
                 "Chrome: __Secure-1PSIDTS, of 1 cookies" % when) in caplog.text
->>>>>>> claude/photos-chrome-keeps-the-sign-in
     assert "SECRET" not in caplog.text and "OTHER" not in caplog.text
 
 
 def test_the_searches_run_in_the_chrome_of_the_sign_in(google, monkeypatch, tmp_path):
-<<<<<<< HEAD
-    """Google ties a sign-in to its browser: the same switches, and none of Playwright's own."""
-=======
     """Google ties a sign-in to its browser: the same switches. That it is driven stays said."""
->>>>>>> claude/photos-chrome-keeps-the-sign-in
     monkeypatch.setattr(photos_door, "HOME_DIR", tmp_path)
     monkeypatch.setattr(photos_door, "_chrome", lambda: "chrome")
     from playwright.sync_api import BrowserType
@@ -411,21 +402,15 @@ def test_the_searches_run_in_the_chrome_of_the_sign_in(google, monkeypatch, tmp_
 
     monkeypatch.setattr(BrowserType, "launch_persistent_context", launched)
     with google.door.browser() as context:
-<<<<<<< HEAD
-        agent = context.new_page().evaluate("navigator.userAgent")
-=======
         page = context.new_page()
         agent, driven = page.evaluate("[navigator.userAgent, navigator.webdriver]")
     assert driven is True and "--enable-automation" in given["args"]
->>>>>>> claude/photos-chrome-keeps-the-sign-in
     assert given["ignore_default_args"] is True and given["headless"] is False
     window = set(photos_door._sign_in_command("x")[2:-2])
     assert window == set(google_photos.same_chrome(tmp_path)[1:]) and window <= set(given["args"])
     assert "Headless" not in agent or "--headless=new" in given["args"]
 
 
-<<<<<<< HEAD
-=======
 class WebAccount(http.server.BaseHTTPRequestHandler):
     """What Chrome itself asks Google about the account that is signed in on a page."""
 
@@ -491,7 +476,6 @@ def test_chrome_does_not_sign_the_page_out_by_itself(tmp_path):
     assert not gone, asked
 
 
->>>>>>> claude/photos-chrome-keeps-the-sign-in
 def test_a_host_that_a_page_misses_is_logged_once_and_by_its_name(google, caplog):
     caplog.set_level("INFO")
     google.page = PAGE + "".join('<img src="https://pictures.example/%d?SECRET">' % n for n in (1, 2))

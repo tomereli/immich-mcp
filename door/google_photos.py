@@ -84,11 +84,6 @@ def resolver(more: tuple = ()) -> str:
 
 def same_chrome(profile: Path) -> List[str]:
     """The switches of the sign-in window and of the searches alike. Google ties a sign-in to
-<<<<<<< HEAD
-    the browser it was made in, so what searches is that same ordinary Chrome."""
-    return ["--user-data-dir=" + str(profile), "--no-first-run", "--no-default-browser-check",
-            "--disable-extensions"]
-=======
     the browser it was made in, so what searches is that same ordinary Chrome.
 
     Chrome's own setting "Allow Chrome sign-in" is off. With it on, Chrome wants an account that
@@ -96,7 +91,6 @@ def same_chrome(profile: Path) -> List[str]:
     then signs the page's account out."""
     return ["--user-data-dir=" + str(profile), "--no-first-run", "--no-default-browser-check",
             "--disable-extensions", "--allow-browser-signin=false"]
->>>>>>> claude/photos-chrome-keeps-the-sign-in
 
 
 def session_cookies(names: Any) -> str:
@@ -252,22 +246,14 @@ class GooglePhotos:
         with sync_playwright() as p:
             try:
                 # Without Playwright's own switches, which make another browser of it: headless,
-<<<<<<< HEAD
-                # and with parts of Chrome turned off that keep a session alive.
-=======
                 # and with parts of Chrome turned off that keep a session alive. One of them is
                 # given back: a site is told that this Chrome is driven, and may turn it away.
->>>>>>> claude/photos-chrome-keeps-the-sign-in
                 context = p.chromium.launch_persistent_context(
                     str(self.profile), channel="chrome", headless=False, accept_downloads=True,
                     service_workers="block", locale="en-US",
                     viewport={"width": 1600, "height": 2400}, ignore_default_args=True,
                     args=same_chrome(self.profile) + [
-<<<<<<< HEAD
-                        resolver(), "--remote-debugging-pipe",
-=======
                         resolver(), "--enable-automation", "--remote-debugging-pipe",
->>>>>>> claude/photos-chrome-keeps-the-sign-in
                         # The page is drawn, and scrolls, also while something covers the window.
                         "--disable-features=CalculateNativeWinOcclusion",
                         "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
@@ -289,20 +275,6 @@ class GooglePhotos:
                 self._log_session(context, "closes")
                 context.close()
 
-<<<<<<< HEAD
-    def _signed_out(self, page: Any, led_to: str) -> Refused:
-        from playwright.sync_api import Error
-
-        self.seen.unlink(missing_ok=True)
-        log.info("signed out: the library led to %s, by %s", led_to, " > ".join(self._way))
-        try:
-            there = page.context.cookies([HOME, SIGN_IN_PAGE])
-            log.info("its session cookies: %s; that outlast Chrome: %s",
-                     session_cookies(c["name"] for c in there),
-                     session_cookies(c["name"] for c in there if c["expires"] > 0))
-        except Error:
-            pass
-=======
     @staticmethod
     def _log_session(context: Any, when: str) -> None:
         """What a session holds before a search and after it tells what became of a lost one."""
@@ -319,7 +291,6 @@ class GooglePhotos:
     def _signed_out(self, led_to: str) -> Refused:
         self.seen.unlink(missing_ok=True)
         log.info("signed out: the library led to %s, by %s", led_to, " > ".join(self._way))
->>>>>>> claude/photos-chrome-keeps-the-sign-in
         return Refused(SIGN_IN, "sign-in")
 
     def _still_there(self, page: Any) -> None:
@@ -336,17 +307,7 @@ class GooglePhotos:
                 raise _LedBack()
         if (parts.hostname in SIGN_IN_HOSTS or parts.path.startswith("/about")
                 or (parts.scheme == "chrome-error" and ABOUT_HOST in self._refused)):
-            raise self._signed_out(page, parts.hostname if parts.scheme == "https" else ABOUT_HOST)
-
-    def _twice(self, page: Any, do: Callable[[], Any]) -> Any:
-        """`do`, and once more when Google's sign-in led back by itself in the middle of it:
-        what it led to may be another page than the one asked for."""
-        for _ in range(2):
-            try:
-                return do()
-            except _LedBack:
-                log.info("Google's sign-in led back to the library by itself")
-        raise self._signed_out(page, SIGN_IN_HOSTS[0])
+            raise self._signed_out(parts.hostname if parts.scheme == "https" else ABOUT_HOST)
 
     def _twice(self, page: Any, do: Callable[[], Any]) -> Any:
         """`do`, and once more when Google's sign-in led back by itself in the middle of it:
