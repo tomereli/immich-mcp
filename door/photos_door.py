@@ -205,11 +205,9 @@ def _chrome() -> str:
 
 def _sign_in_command(address: str) -> List[str]:
     """The profile the searches use, in an ordinary Chrome window that nothing drives."""
-    from google_photos import SIGN_IN_PARTS, resolver
+    from google_photos import SIGN_IN_PARTS, resolver, same_chrome
 
-    return [_chrome(), "--user-data-dir=" + str(_profile()), "--no-first-run",
-            "--no-default-browser-check", "--disable-extensions", resolver(SIGN_IN_PARTS),
-            "--app=" + address]
+    return [_chrome(), *same_chrome(_profile()), resolver(SIGN_IN_PARTS), "--app=" + address]
 
 
 def sign_in() -> int:

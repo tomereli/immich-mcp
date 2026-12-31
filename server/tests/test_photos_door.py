@@ -243,6 +243,7 @@ class Google:
     def __init__(self):
         self.signed_in = True
         self.missing = ""
+        self.passes = False  # the library leads to the sign-in once, and is led back to
         self.asked: list[str] = []
         self.page = PAGE
 
@@ -254,6 +255,15 @@ class Google:
         self.asked.append(url)
         if not self.signed_in and "photos.google.com" in url:
             return route.fulfill(content_type="text/html", body=TO_SIGN_IN)
+        if self.passes and "/search/" in url:
+            return route.fulfill(content_type="text/html",
+                                 body="<script>location.href='https://accounts.google.com/pass'</script>")
+        if url == "https://accounts.google.com/pass":
+            self.passes = False
+            return route.fulfill(content_type="text/html", body="<script>setTimeout(() => "
+                                 "location.href = 'https://photos.google.com/back', 500)</script>")
+        if url == "https://photos.google.com/back":
+            return route.fulfill(content_type="text/html", body="<body>Photos")
         if "/search/" in url and "/photo/" not in url:
             return route.fulfill(content_type="text/html", body=self.page)
         if "batchexecute" in url:
@@ -344,6 +354,57 @@ def test_signed_out_is_when_the_library_leads_to_the_sign_in(google, caplog):
         google.door.find("masha", None, None, 5)
     assert not google.door.seen.exists()
     assert "the library led to accounts.google.com" in caplog.text
+
+
+def test_a_sign_in_that_leads_back_by_itself_is_no_sign_out(google, caplog):
+    """So Google renews a session. It may lead back to another page than the one asked for."""
+    caplog.set_level("INFO")
+    google.passes = True
+    assert google.door.find("masha", DAY, DAY, 10)["hits"]
+    assert google.door.seen.exists() and "led back to the library by itself" in caplog.text
+    assert "https://photos.google.com/back" in google.asked
+
+
+def test_the_log_names_the_session_cookies_and_not_what_is_in_them(google, caplog):
+    caplog.set_level("INFO")
+    google.signed_in = False
+    tap = google.door.tap
+
+    def with_cookies(context):
+        tap(context)
+        context.add_cookies([
+            {"name": "__Secure-1PSIDTS", "value": "SECRET", "url": google_photos.HOME,
+             "expires": time.time() + 9999},
+            {"name": "SID", "value": "SECRET", "url": google_photos.HOME},
+            {"name": "OTHER", "value": "SECRET", "url": google_photos.HOME}])
+
+    google.door.tap = with_cookies
+    with pytest.raises(Refused):
+        google.door.find("masha", None, None, 5)
+    assert ("its session cookies: SID __Secure-1PSIDTS, of 3 cookies; that outlast Chrome: "
+            "__Secure-1PSIDTS, of 1 cookies") in caplog.text
+    assert "SECRET" not in caplog.text and "OTHER" not in caplog.text
+
+
+def test_the_searches_run_in_the_chrome_of_the_sign_in(google, monkeypatch, tmp_path):
+    """Google ties a sign-in to its browser: the same switches, and none of Playwright's own."""
+    monkeypatch.setattr(photos_door, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(photos_door, "_chrome", lambda: "chrome")
+    from playwright.sync_api import BrowserType
+
+    given, launch = {}, BrowserType.launch_persistent_context
+
+    def launched(self, *args, **options):
+        given.update(options)
+        return launch(self, *args, **options)
+
+    monkeypatch.setattr(BrowserType, "launch_persistent_context", launched)
+    with google.door.browser() as context:
+        agent = context.new_page().evaluate("navigator.userAgent")
+    assert given["ignore_default_args"] is True and given["headless"] is False
+    window = set(photos_door._sign_in_command("x")[2:-2])
+    assert window == set(google_photos.same_chrome(tmp_path)[1:]) and window <= set(given["args"])
+    assert "Headless" not in agent or "--headless=new" in given["args"]
 
 
 def test_a_host_that_a_page_misses_is_logged_once_and_by_its_name(google, caplog):
