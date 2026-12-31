@@ -312,6 +312,18 @@ def test_only_the_asked_original_is_downloaded(google, tmp_path):
         google.door.fetch("AF1QipNeverFound", tmp_path)
 
 
+def test_the_sign_in_window_opens_where_its_resolver_lets_it(monkeypatch, tmp_path):
+    """Signed out, the library itself leads to www.google.com, which that Chrome cannot find."""
+    ran = []
+    monkeypatch.setattr(photos_door, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(photos_door, "_chrome", lambda: "chrome")
+    monkeypatch.setattr(photos_door.subprocess, "run", lambda args, **_: ran.append(args))
+    assert photos_door.sign_in() == 0
+    opened = ran[0][-1].removeprefix("--app=")
+    assert opened.startswith("https://accounts.google.com/") and opened.endswith(google_photos.HOME)
+    assert google_photos.may_open(opened) and google_photos.resolver() in ran[0]
+
+
 def test_signed_out_says_to_sign_in_before_anything_is_opened(google):
     google.signed_in = False
     google.door.seen.touch()

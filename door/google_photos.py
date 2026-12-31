@@ -35,6 +35,8 @@ START_CHROME, OPEN_PAGE, SEARCH, READ, DOWNLOAD = (
     "start Chrome", "open the page", "search", "read the results", "download")
 # Signed out, the library leads to a page about Google Photos on this host.
 ABOUT_HOST = "www.google.com"
+# So its sign-in window opens here, and Google leads on to the library.
+SIGN_IN_PAGE = "https://accounts.google.com/ServiceLogin?continue=" + HOME
 # What may be navigated to: the library, the sign-in, and where downloads come from.
 SIGN_IN_HOSTS = ("accounts.google.com", "accounts.google.co.il", "accounts.youtube.com")
 FILES = (".googleusercontent.com", ".usercontent.google.com")

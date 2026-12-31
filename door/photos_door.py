@@ -190,13 +190,13 @@ def _chrome() -> str:
 
 def sign_in() -> int:
     """The same profile in an ordinary Chrome window that nothing drives."""
-    from google_photos import HOME, resolver, seen_file
+    from google_photos import SIGN_IN_PAGE, resolver, seen_file
 
     seen_file(_profile()).unlink(missing_ok=True)  # until a search sees the sign-in
     print("A Chrome window opens. Sign in to Google there; when your photos show, close it.")
     subprocess.run([_chrome(), "--user-data-dir=" + str(_profile()), "--no-first-run",
                     "--no-default-browser-check", "--disable-extensions", resolver(),
-                    "--app=" + HOME], check=False)
+                    "--app=" + SIGN_IN_PAGE], check=False)
     return 0
 
 
