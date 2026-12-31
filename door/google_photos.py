@@ -84,9 +84,13 @@ def resolver(more: tuple = ()) -> str:
 
 def same_chrome(profile: Path) -> List[str]:
     """The switches of the sign-in window and of the searches alike. Google ties a sign-in to
-    the browser it was made in, so what searches is that same ordinary Chrome."""
+    the browser it was made in, so what searches is that same ordinary Chrome.
+
+    Chrome's own setting "Allow Chrome sign-in" is off. With it on, Chrome wants an account that
+    signs in on a page for itself too, asks for its token at a host that is not found here, and
+    then signs the page's account out."""
     return ["--user-data-dir=" + str(profile), "--no-first-run", "--no-default-browser-check",
-            "--disable-extensions"]
+            "--disable-extensions", "--allow-browser-signin=false"]
 
 
 def session_cookies(names: Any) -> str:
@@ -265,22 +269,28 @@ class GooglePhotos:
                 if self.tap:
                     self.tap(context)
                 self._guard(context)  # last, so it is asked first
+                self._log_session(context, "opens")
                 yield context
             finally:
+                self._log_session(context, "closes")
                 context.close()
 
-    def _signed_out(self, page: Any, led_to: str) -> Refused:
+    @staticmethod
+    def _log_session(context: Any, when: str) -> None:
+        """What a session holds before a search and after it tells what became of a lost one."""
         from playwright.sync_api import Error
 
+        try:
+            there = context.cookies([HOME, SIGN_IN_PAGE])
+        except Error:
+            return
+        log.info("Chrome %s with session cookies: %s; that outlast Chrome: %s", when,
+                 session_cookies(c["name"] for c in there),
+                 session_cookies(c["name"] for c in there if c["expires"] > 0))
+
+    def _signed_out(self, led_to: str) -> Refused:
         self.seen.unlink(missing_ok=True)
         log.info("signed out: the library led to %s, by %s", led_to, " > ".join(self._way))
-        try:
-            there = page.context.cookies([HOME, SIGN_IN_PAGE])
-            log.info("its session cookies: %s; that outlast Chrome: %s",
-                     session_cookies(c["name"] for c in there),
-                     session_cookies(c["name"] for c in there if c["expires"] > 0))
-        except Error:
-            pass
         return Refused(SIGN_IN, "sign-in")
 
     def _still_there(self, page: Any) -> None:
@@ -297,7 +307,7 @@ class GooglePhotos:
                 raise _LedBack()
         if (parts.hostname in SIGN_IN_HOSTS or parts.path.startswith("/about")
                 or (parts.scheme == "chrome-error" and ABOUT_HOST in self._refused)):
-            raise self._signed_out(page, parts.hostname if parts.scheme == "https" else ABOUT_HOST)
+            raise self._signed_out(parts.hostname if parts.scheme == "https" else ABOUT_HOST)
 
     def _twice(self, page: Any, do: Callable[[], Any]) -> Any:
         """`do`, and once more when Google's sign-in led back by itself in the middle of it:
@@ -307,7 +317,7 @@ class GooglePhotos:
                 return do()
             except _LedBack:
                 log.info("Google's sign-in led back to the library by itself")
-        raise self._signed_out(page, SIGN_IN_HOSTS[0])
+        raise self._signed_out(SIGN_IN_HOSTS[0])
 
     def _open(self, page: Any, url: str) -> Any:
         from playwright.sync_api import Error
