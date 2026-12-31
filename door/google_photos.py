@@ -29,7 +29,10 @@ log = logging.getLogger("photos_door")
 
 LIBRARY = "photos.google.com"
 HOME = "https://" + LIBRARY + "/"
-SIGN_IN = "Google sign-in is needed in the photos browser on the PC"
+SIGN_IN = "Google Photos is not signed in on the PC"
+# What a question is at, as a report names it.
+START_CHROME, OPEN_PAGE, SEARCH, READ, DOWNLOAD = (
+    "start Chrome", "open the page", "search", "read the results", "download")
 # Signed out, the library leads to a page about Google Photos on this host.
 ABOUT_HOST = "www.google.com"
 # What may be navigated to: the library, the sign-in, and where downloads come from.
@@ -149,10 +152,17 @@ def data_in(text: str) -> List[Any]:
     return found
 
 
+def seen_file(profile: Path) -> Path:
+    """There while the last thing known of this profile is that it is signed in."""
+    return Path(profile).parent / "signed-in"
+
+
 class GooglePhotos:
     def __init__(self, profile: Path, tap: Optional[Callable] = None):
         self.profile = Path(profile)
         self.tap = tap  # the tests answer for Google here
+        self.step: Callable[[str], None] = lambda name: None  # told each step as it begins
+        self.seen = seen_file(profile)
         self._found: Dict[str, str] = {}  # {id: its address} for what searches returned
         self._refused: set = set()  # hosts this browser was kept from
 
@@ -185,6 +195,7 @@ class GooglePhotos:
 
         self.profile.mkdir(parents=True, exist_ok=True)
         self._refused.clear()
+        self.step(START_CHROME)
         with sync_playwright() as p:
             try:
                 context = p.chromium.launch_persistent_context(
@@ -194,6 +205,8 @@ class GooglePhotos:
                     chromium_sandbox=os.name == "nt", timeout=60_000)
             except Error as exc:
                 log.warning("Chrome did not start: %s", exc)
+                if not self.seen.exists():  # its sign-in window may be open and waiting
+                    raise Refused(SIGN_IN, "sign-in") from None
                 raise Refused("The photos browser did not start on the PC. If its sign-in window is "
                               "open there, close it and try again.", "browser") from None
             try:
@@ -204,22 +217,29 @@ class GooglePhotos:
             finally:
                 context.close()
 
-    @staticmethod
-    def _signed_in(context: Any) -> None:
+    def _signed_out(self) -> Refused:
+        self.seen.unlink(missing_ok=True)
+        return Refused(SIGN_IN, "sign-in")
+
+    def _signed_in(self, context: Any) -> None:
         if not any(c["name"] in ("SID", "__Secure-1PSID") for c in context.cookies(HOME)):
-            raise Refused(SIGN_IN, "sign-in")
+            raise self._signed_out()
+        self.seen.touch()
 
     def _still_there(self, page: Any) -> None:
         parts = urlsplit(page.url)
         if (parts.hostname in SIGN_IN_HOSTS or parts.path.startswith("/about")
                 or (parts.scheme == "chrome-error" and ABOUT_HOST in self._refused)):
-            raise Refused(SIGN_IN, "sign-in")
+            raise self._signed_out()
 
     def _open(self, page: Any, url: str) -> Any:
         from playwright.sync_api import Error
 
+        self.step(OPEN_PAGE)
         try:
-            response = page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            response = page.goto(url, wait_until="commit", timeout=45_000)
+            self._still_there(page)  # a sign-in page is not waited for
+            page.wait_for_load_state("domcontentloaded", timeout=45_000)
         except Error as exc:
             log.warning("a page did not open: %s", exc)
             response = None
@@ -239,6 +259,7 @@ class GooglePhotos:
             answers: List[Any] = []
             page.on("response", lambda r: answers.append(r) if "/batchexecute" in r.url else None)
             answers.insert(0, self._open(page, HOME + "search/" + quote(words, safe="") + "?hl=en"))
+            self.step(SEARCH)
             hits, more = self._results(page, answers, start, end, most)
             shown = context.new_page()
             said = [{"id": given, "taken_at": item.taken_at, "type": "video" if item.video else "photo",
@@ -272,6 +293,8 @@ class GooglePhotos:
                 item = _ITEM_ADDRESS.search(address)
                 if item:
                     order.setdefault(item.group(1), address)
+            if order and not before:
+                self.step(READ)
             hits = [(given, known[given]) for given in order if given in known
                     and (not start or known[given].taken.date() >= start)
                     and (not end or known[given].taken.date() <= end)]
@@ -329,6 +352,7 @@ class GooglePhotos:
                 page.wait_for_load_state("load", timeout=20_000)
             except Late:
                 pass
+            self.step(DOWNLOAD)
             for _ in range(3):  # the shortcut does nothing until the viewer is ready
                 self._still_there(page)
                 try:

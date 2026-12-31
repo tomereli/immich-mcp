@@ -5642,11 +5642,13 @@ class PhotoSource(str, Enum):
 
 
 class PhotosRefused(Exception):
-    """A sentence for the caller. `whole`: no other item would fare better."""
+    """A sentence for the caller. `whole`: no other item would fare better. `signed_out`: the
+    door's browser is not signed in to Google."""
 
-    def __init__(self, sentence: str, whole: bool = False):
+    def __init__(self, sentence: str, whole: bool = False, signed_out: bool = False):
         super().__init__(sentence)
         self.whole = whole
+        self.signed_out = signed_out
 
 
 @contextlib.asynccontextmanager
@@ -5666,7 +5668,8 @@ async def _ask_door(path: str, question: Dict[str, Any], timeout: httpx.Timeout)
                     except ValueError:
                         said = {}
                     raise PhotosRefused(said.get("error") or f"The photos door on the PC answered "
-                                        f"HTTP {resp.status_code}.", said.get("code") != "item")
+                                        f"HTTP {resp.status_code}.", said.get("code") != "item",
+                                        said.get("signed_in") is False)
                 yield resp
     except (httpx.ConnectError, httpx.ConnectTimeout):
         raise PhotosRefused("The photos door is not running on the PC. It starts when the person "
@@ -5827,7 +5830,8 @@ async def photos_find(
         list: a TextContent with JSON {"hits": [{"n": int, "id": str, "taken_at": str,
         "type": "photo"|"video", "in_immich": asset id or null}], "more": true when there
         may be others - narrow the dates}, then an ImageContent with the same numbers. Or
-        one TextContent with a sentence saying what is wrong.
+        one TextContent: JSON {"signed_in": false, "error": str} when a person has to sign
+        in to Google on the PC, else a sentence saying what is wrong.
     """
     try:
         words = (query or "").strip() or None
@@ -5864,6 +5868,8 @@ async def photos_find(
                 [h["type"] == "video" for h in hits]))
         return answer
     except PhotosRefused as exc:
+        if exc.signed_out:
+            return [TextContent(type="text", text=_compact({"signed_in": False, "error": str(exc)}))]
         return [TextContent(type="text", text=str(exc))]
     except Exception as exc:  # noqa: BLE001
         return [TextContent(type="text", text=_error(exc))]

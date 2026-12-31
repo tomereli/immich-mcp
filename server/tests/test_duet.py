@@ -12,7 +12,7 @@ import tree_tools
 from conftest import SERVER  # noqa: F401 - conftest sets the import path
 from test_callers import ADDED, CALLERS, MAIN_ONLY, _rpc
 from test_clip import ASSET
-from test_photos_tools import A, SIGN_IN, TOKEN, _library, door  # noqa: F401
+from test_photos_tools import A, SIGN_IN, SIGNED_OUT, TOKEN, _library, door  # noqa: F401
 
 DUET = "duet-secret"
 URL = "/mcp?token=" + DUET
@@ -141,8 +141,9 @@ def test_a_caller_finds_and_brings_and_is_told_nothing_of_the_session(photos, im
         assert json.loads(brought[0]["text"])["items"][0]["status"] == "uploaded"
         assert len(lib["uploads"]) == 1
 
-        door.refuse = {"error": SIGN_IN, "code": "sign-in"}
-        assert call("photos_find", {"source": "google", "query": "x"})[0]["text"] == SIGN_IN
+        door.refuse = SIGNED_OUT
+        assert json.loads(call("photos_find", {"source": "google", "query": "x"})[0]["text"]) == {
+            "signed_in": False, "error": SIGN_IN}
         door.httpd.shutdown()
         door.httpd.server_close()
         assert "not running" in call("photos_find", {"source": "google", "query": "x"})[0]["text"]

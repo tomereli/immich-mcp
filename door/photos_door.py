@@ -18,6 +18,7 @@ HOME_DIR, outside the repository.
 from __future__ import annotations
 
 import argparse
+import functools
 import hmac
 import json
 import logging
@@ -32,7 +33,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from datetime import date
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -70,8 +71,8 @@ def _day(value: Any) -> Optional[date]:
     return date.fromisoformat(value) if value else None
 
 
-def server(shelves: Dict[str, Any], token: str, port: int = PORT) -> HTTPServer:
-    """One request at a time, in the thread that serves: a Chrome profile opens only once."""
+def server(shelves: Dict[str, Any], token: str, port: int = PORT) -> ThreadingHTTPServer:
+    """A thread for each request: one that waits for Google keeps no other from its answer."""
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 60
@@ -113,7 +114,10 @@ def server(shelves: Dict[str, Any], token: str, port: int = PORT) -> HTTPServer:
                 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
                     return self._file(*shelf.fetch(*question, folder))
             except Refused as exc:
-                return self._send(409, {"error": str(exc), "code": exc.code})
+                said = {"error": str(exc), "code": exc.code}
+                if exc.code == "sign-in":
+                    said["signed_in"] = False
+                return self._send(409, said)
             except ConnectionError:
                 log.warning("whoever asked went away")
             except Exception as exc:  # noqa: BLE001 - the next question must still be answered
@@ -138,7 +142,7 @@ def server(shelves: Dict[str, Any], token: str, port: int = PORT) -> HTTPServer:
                     # Too late for a sentence. The answer ends short, which its reader sees.
                     log.warning("a file broke off: %s", type(exc).__name__)
 
-    return HTTPServer(("127.0.0.1", port), Handler)
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
 # ------------------------------------------------------------------- on the command line
@@ -153,7 +157,8 @@ def _profile() -> Path:
 
 
 def serve() -> int:
-    from google_photos import GooglePhotos
+    from apart import Apart
+    from google_photos import GooglePhotos, seen_file
     from icloud_photos import ICloudPhotos
 
     if not _token():
@@ -164,7 +169,9 @@ def serve() -> int:
     handler.setFormatter(_Scrub("%(asctime)s %(levelname)s %(message)s"))
     log.addHandler(handler)
     log.setLevel(logging.INFO)
-    httpd = server({"google": GooglePhotos(_profile()), "icloud": ICloudPhotos(ICLOUD_DIR)}, _token())
+    google = Apart(functools.partial(GooglePhotos, _profile()), seen_file(_profile()))
+    google.ready()
+    httpd = server({"google": google, "icloud": ICloudPhotos(ICLOUD_DIR)}, _token())
     log.info("listening on 127.0.0.1:%d", PORT)
     httpd.serve_forever()
     return 0
@@ -183,8 +190,9 @@ def _chrome() -> str:
 
 def sign_in() -> int:
     """The same profile in an ordinary Chrome window that nothing drives."""
-    from google_photos import HOME, resolver
+    from google_photos import HOME, resolver, seen_file
 
+    seen_file(_profile()).unlink(missing_ok=True)  # until a search sees the sign-in
     print("A Chrome window opens. Sign in to Google there; when your photos show, close it.")
     subprocess.run([_chrome(), "--user-data-dir=" + str(_profile()), "--no-first-run",
                     "--no-default-browser-check", "--disable-extensions", resolver(),

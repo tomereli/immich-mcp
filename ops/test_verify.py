@@ -90,12 +90,16 @@ def test_a_known_search_in_google_photos_must_find_something_with_a_time():
         assert code == 1 and any(l.startswith("FAIL google photos: ") for l in lines), broken
 
 
-@pytest.mark.parametrize("said", ["Google sign-in is needed in the photos browser on the PC",
-                                  "The photos door is not set up on the PC: see the README."])
-def test_what_only_a_person_can_do_is_said_and_is_not_red(said):
+NOT_SET_UP = "The photos door is not set up on the PC: see the README."
+
+
+@pytest.mark.parametrize("said, line", [
+    (json.dumps({"signed_in": False, "error": verify.SIGNED_OUT}), verify.SIGNED_OUT),
+    (NOT_SET_UP, NOT_SET_UP)])
+def test_what_only_a_person_can_do_is_said_and_is_not_red(said, line):
     code, lines = _run(FakeServer(mode="full", photos=said))
     assert code == 0
-    assert "google photos not asked: " + said in lines
+    assert "google photos not asked: " + line in lines
 
 
 def test_a_deploy_does_not_ask_google(monkeypatch):

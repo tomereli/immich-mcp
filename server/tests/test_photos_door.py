@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -208,14 +209,20 @@ def test_a_file_is_sent_whole_and_the_doors_copy_is_removed(asked):
     status, headers, raw = asked("/fetch", {"source": "google", "id": "x"})
     assert (status, raw) == (200, b"whole file")
     assert headers["X-Name"] == "%D7%AA%D7%9E%D7%95%D7%A0%D7%94.jpg"
-    assert asked("/find", FIND)[0] == 200  # one at a time: the first is over when this answers
+    until = time.monotonic() + 10  # it goes after the last byte is sent
+    while asked.shelf.left.exists() and time.monotonic() < until:
+        time.sleep(0.05)
     assert not asked.shelf.left.exists()
 
 
 def test_a_refusal_is_its_sentence_and_a_crash_says_no_address(asked):
-    asked.shelf.fail = Refused("Google sign-in is needed", "sign-in")
+    asked.shelf.fail = Refused("The page is gone", "browser")
     status, _, raw = asked("/find", FIND)
-    assert status == 409 and json.loads(raw) == {"error": "Google sign-in is needed", "code": "sign-in"}
+    assert status == 409 and json.loads(raw) == {"error": "The page is gone", "code": "browser"}
+    asked.shelf.fail = Refused(google_photos.SIGN_IN, "sign-in")
+    status, _, raw = asked("/find", FIND)
+    assert status == 409 and json.loads(raw) == {
+        "error": "Google Photos is not signed in on the PC", "code": "sign-in", "signed_in": False}
     asked.shelf.fail = RuntimeError("at https://photos.google.com/x?token=SECRET")
     status, _, raw = asked("/find", FIND)
     assert status == 500 and b"SECRET" not in raw and b"RuntimeError" in raw
@@ -276,7 +283,11 @@ def google(tmp_path):
 
 
 def test_a_search_reads_the_results_and_scrolls_for_more(google):
+    steps = []
+    google.door.step = steps.append
     said = google.door.find("masha", DAY, DAY, 10)
+    assert steps == ["start Chrome", "open the page", "search", "read the results"]
+    assert google.door.seen.exists()
     assert [(h["id"], h["taken_at"], h["type"]) for h in said["hits"]] == [
         (PHOTO, "2026-12-18T19:30:00+02:00", "photo"),
         (VIDEO, "2026-12-18T19:31:00+02:00", "video"),
@@ -303,15 +314,17 @@ def test_only_the_asked_original_is_downloaded(google, tmp_path):
 
 def test_signed_out_says_to_sign_in_before_anything_is_opened(google):
     google.signed_in = False
-    with pytest.raises(Refused, match="^Google sign-in is needed in the photos browser on the PC$"):
+    google.door.seen.touch()
+    with pytest.raises(Refused, match="^Google Photos is not signed in on the PC$"):
         google.door.find("masha", None, None, 5)
-    assert google.asked == []
+    assert google.asked == [] and not google.door.seen.exists()
 
 
 def test_a_page_that_leads_to_sign_in_says_so_too(google):
     google.page = "<script>location.href='https://accounts.google.com/v3/signin'</script>"
-    with pytest.raises(Refused, match="sign-in is needed"):
+    with pytest.raises(Refused, match="not signed in"):
         google.door.find("masha", None, None, 5)
+    assert not google.door.seen.exists()
 
 
 def test_results_that_cannot_be_read_are_an_error_and_not_an_empty_answer(google):
