@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, ContextManager, Dict, List, Optional
 from urllib.parse import parse_qs, urlsplit
 
-from google_photos import HOME, LIBRARY, SIGN_IN_HOSTS, SIGN_IN_PAGE, seen_file
+from google_photos import HOME, LIBRARY, SIGN_IN_HOSTS, SIGN_IN_PAGE, seen_file, session_cookies
 from his_chrome import KEYS, NO_WINDOW, Broken, HisChrome, end_leftovers
 
 log = logging.getLogger("photos_door")
@@ -232,8 +232,7 @@ class Window:
                 there += 1
                 if there < SETTLED:
                     continue
-                if not has & GOOGLES:
-                    log.info("sign-in page: the library is open without the known cookies, of %d", len(has))
+                log.info("sign-in page: the library is open; session cookies: %s", session_cookies(has))
                 return True
             there = 0
             if at.hostname in SIGN_IN_HOSTS or not has & GOOGLES:

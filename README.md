@@ -143,10 +143,11 @@ photos_bring(source="google", ids=["..."], album="Film")
 
 ### The photos door
 
-`door/photos_door.py` does the searching and downloading. It runs on the PC, outside the container, listens on `127.0.0.1:3105`, and answers only whoever has its key. It opens Chrome only while it answers, with a profile of its own:
+`door/photos_door.py` does the searching and downloading. It runs on the PC, outside the container, listens on `127.0.0.1:3105`, and answers only whoever has its key. It opens Chrome only while it answers, in a window on the PC, with a profile of its own:
 
 - Only `photos.google.com` and Google's sign-in and download hosts can be opened. Every navigation is checked, a refused one is logged, and Chrome runs with a resolver that finds no other host.
-- The profile with the Google session, the key and the log are in `~/.immich-photos-door`, outside the repository. No answer has a page, an address or a cookie in it, and the log has only host names.
+- The profile with the Google session, the key and the log are in `~/.immich-photos-door`, outside the repository. No answer has a page, an address or a cookie in it, and the log has only host names and, when a session is gone, the names of its cookies.
+- Google ties a sign-in to the browser it was made in. So searches run in the same ordinary Chrome as the sign-in window, with the same switches (`same_chrome`), and not in the headless one with Playwright's own. What differs is `--enable-automation`: a search is driven by a program, and its Chrome says so to every site (`navigator.webdriver`). If Google turns such a browser away, that is its answer.
 
 Set it up once, on the PC, in PowerShell. It needs Chrome and Python 3.12 or later:
 
