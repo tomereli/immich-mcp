@@ -95,8 +95,10 @@ class Apart:
         told that Google is not signed in."""
         with self._one:
             self._end()
-            yield
-            self._start()
+            try:
+                yield
+            finally:
+                self._start()
 
     def _start(self) -> None:
         if self._process is not None and self._process.is_alive():

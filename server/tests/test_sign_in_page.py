@@ -291,9 +291,10 @@ def test_a_last_page_that_this_chrome_does_not_find_leads_on_to_the_library(monk
 
 def test_a_window_nobody_looks_at_closes_and_opens_again(monkeypatch, tmp_path):
     window, _ = watched(monkeypatch, tmp_path, [("https://accounts.google.com/", [])], idle=-1)
+    first = window._thread
     assert window.state == "closed" and not window.done.is_set() and not (tmp_path / "signed-in").exists()
     window.open()
-    assert window.state != "closed" or window._thread.is_alive()
+    assert window._thread is not first
     window.close()
 
 
@@ -313,7 +314,7 @@ if os.environ.get("CI"):
     import playwright  # noqa: F401 - CI installs it; there these tests must run
 
 EMAIL, PASSWORD = "someone@example.com", 'p"\\a s&s<w>ö1'
-FORM = """<!doctype html><body style="margin:0;height:3000px"><form action="%s" method="post">
+FORM = """<!doctype html><style>input {box-sizing: border-box}</style><body style="margin:0;height:3000px"><form action="%s" method="post">
 <input name="hidden" type="password" tabindex="-1" aria-hidden="true" style="position:absolute;top:0">
 <input name="x" type="%s" value="old" style="position:absolute;left:20px;top:120px;width:300px;height:44px">
 <button style="position:absolute;left:220px;top:200px;width:100px;height:44px">Next</button></form>"""
@@ -435,13 +436,13 @@ def test_what_he_does_reaches_the_window(fake_google, tmp_path):
             time.sleep(0.1)
         assert chrome.fields()["fields"][0]["y"] == 70
         chrome.fill(170, 92, "")
-        chrome.write("ab")
+        chrome.write("a@bc")
         chrome.key("Backspace")
         chrome.key("Enter")
         until = time.monotonic() + 10
         while not FakeGoogle.given and time.monotonic() < until:
             time.sleep(0.1)
-        assert FakeGoogle.given == ["a"]
+        assert FakeGoogle.given == ["a@b"]
         with pytest.raises(his_chrome.Broken) as said:
             chrome._page.ask("Input.nothing", text="SECRET")
         assert "SECRET" not in str(said.value)
