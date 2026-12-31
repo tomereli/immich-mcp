@@ -242,13 +242,14 @@ class GooglePhotos:
         with sync_playwright() as p:
             try:
                 # Without Playwright's own switches, which make another browser of it: headless,
-                # and with parts of Chrome turned off that keep a session alive.
+                # and with parts of Chrome turned off that keep a session alive. One of them is
+                # given back: a site is told that this Chrome is driven, and may turn it away.
                 context = p.chromium.launch_persistent_context(
                     str(self.profile), channel="chrome", headless=False, accept_downloads=True,
                     service_workers="block", locale="en-US",
                     viewport={"width": 1600, "height": 2400}, ignore_default_args=True,
                     args=same_chrome(self.profile) + [
-                        resolver(), "--remote-debugging-pipe",
+                        resolver(), "--enable-automation", "--remote-debugging-pipe",
                         # The page is drawn, and scrolls, also while something covers the window.
                         "--disable-features=CalculateNativeWinOcclusion",
                         "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",

@@ -387,7 +387,7 @@ def test_the_log_names_the_session_cookies_and_not_what_is_in_them(google, caplo
 
 
 def test_the_searches_run_in_the_chrome_of_the_sign_in(google, monkeypatch, tmp_path):
-    """Google ties a sign-in to its browser: the same switches, and none of Playwright's own."""
+    """Google ties a sign-in to its browser: the same switches. That it is driven stays said."""
     monkeypatch.setattr(photos_door, "HOME_DIR", tmp_path)
     monkeypatch.setattr(photos_door, "_chrome", lambda: "chrome")
     from playwright.sync_api import BrowserType
@@ -400,7 +400,9 @@ def test_the_searches_run_in_the_chrome_of_the_sign_in(google, monkeypatch, tmp_
 
     monkeypatch.setattr(BrowserType, "launch_persistent_context", launched)
     with google.door.browser() as context:
-        agent = context.new_page().evaluate("navigator.userAgent")
+        page = context.new_page()
+        agent, driven = page.evaluate("[navigator.userAgent, navigator.webdriver]")
+    assert driven is True and "--enable-automation" in given["args"]
     assert given["ignore_default_args"] is True and given["headless"] is False
     window = set(photos_door._sign_in_command("x")[2:-2])
     assert window == set(google_photos.same_chrome(tmp_path)[1:]) and window <= set(given["args"])

@@ -147,7 +147,7 @@ photos_bring(source="google", ids=["..."], album="Film")
 
 - Only `photos.google.com` and Google's sign-in and download hosts can be opened. Every navigation is checked, a refused one is logged, and Chrome runs with a resolver that finds no other host.
 - The profile with the Google session, the key and the log are in `~/.immich-photos-door`, outside the repository. No answer has a page, an address or a cookie in it, and the log has only host names and, when a session is gone, the names of its cookies.
-- Google ties a sign-in to the browser it was made in. So searches run in the same ordinary Chrome as the sign-in window, with the same switches (`same_chrome`), and not in the headless one with Playwright's own.
+- Google ties a sign-in to the browser it was made in. So searches run in the same ordinary Chrome as the sign-in window, with the same switches (`same_chrome`), and not in the headless one with Playwright's own. What differs is `--enable-automation`: a search is driven by a program, and its Chrome says so to every site (`navigator.webdriver`). If Google turns such a browser away, that is its answer.
 
 Set it up once, on the PC, in PowerShell. It needs Chrome and Python 3.12 or later:
 
