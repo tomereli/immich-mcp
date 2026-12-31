@@ -24,7 +24,8 @@ log = logging.getLogger("photos_door")
 
 FIND_SECONDS = 170.0   # under the server's 180
 FETCH_SECONDS = 880.0  # under the server's 900
-# While no sign-in has been seen, a browser this late is taken to be waiting for one.
+# While no sign-in has been seen, a Chrome that has not started by now is taken to be waiting for
+# one: its sign-in window may have the profile.
 UNSEEN_SECONDS = 20.0
 
 
@@ -95,6 +96,7 @@ class Apart:
         told that Google is not signed in."""
         with self._one:
             self._end()
+            self.step = START_CHROME  # what a question that waits meanwhile is at
             try:
                 yield
             finally:
@@ -126,9 +128,12 @@ class Apart:
         if line is not None:
             line.close()
 
+    def _waits_for_him(self) -> bool:
+        return self.step == START_CHROME and not self.seen.exists()
+
     def _late(self, sentence: str) -> Refused:
         log.warning("late at the step: %s", self.step)
-        if not self.seen.exists():
+        if self._waits_for_him():
             return Refused(SIGN_IN, "sign-in")
         return Refused(sentence % self.step, "browser")
 
@@ -137,7 +142,7 @@ class Apart:
 
         def left() -> float:
             most = self.seconds[verb]
-            if not self.seen.exists():
+            if self._waits_for_him():
                 most = min(most, self.unseen_seconds)
             return most - (time.monotonic() - began)
 

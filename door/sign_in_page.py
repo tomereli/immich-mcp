@@ -6,7 +6,7 @@ The door puts it up when asked (`photos_door.py sign-in-page`) for up to HOURS. 
 tailnet only, by `tailscale serve`, and it opens only on a phone or tablet of the PC's owner:
 tailscale says whose the caller's address is, and no tag, no other person and no other machine
 will do. Chrome opens when his phone looks and closes when he has signed in, or when nobody
-has looked for IDLE seconds.
+has looked for IDLE seconds, AWAY once he has begun.
 
 What he types goes from his phone to that Chrome. It is not logged, kept or returned, and
 neither is a picture of the window; the log has only how things went, in fixed words.
@@ -39,11 +39,14 @@ HTTPS = 8455   # on the tailnet
 TARGET = "http://127.0.0.1:%d" % PORT
 HOURS = 12.0
 IDLE = 300.0     # seconds with nobody looking before Chrome closes
+AWAY = 1200.0    # and once he has done something in it: Google may send him to another app
+SETTLED = 3      # looks at the library in a row that make it a sign-in
 LINGER = 120.0   # seconds the page stays to say that he is signed in
 KNOWN = 600.0    # seconds a phone is known before tailscale is asked again
 WAIT = 8.0       # seconds a look waits for something new
 LONGEST = 1000   # characters in one field
 LEADS = 3        # times he is led to the library, before it is back to the sign-in
+GOOGLES = {"SID", "__Secure-1PSID"}  # the cookies of a sign-in, as Google names them
 HTML = Path(__file__).with_name("sign_in_page.html")
 
 
@@ -144,9 +147,9 @@ class Window:
 
     def __init__(self, command: Callable[[str], List[str]], profile: Path,
                  aside: Callable[[], ContextManager], address: str = SIGN_IN_PAGE, home: str = HOME,
-                 idle: float = IDLE):
+                 idle: float = IDLE, away: float = AWAY):
         self.command, self.profile, self.aside = command, Path(profile), aside
-        self.address, self.home, self.idle = address, home, idle
+        self.address, self.home, self.idle, self.away = address, home, idle, away
         self.state, self.why = "closed", ""
         self.done = threading.Event()
         self._stop = threading.Event()
@@ -155,6 +158,7 @@ class Window:
         self._thread: Optional[threading.Thread] = None
         self._looked = 0.0
         self._acted = False  # he did something since the page was last taken elsewhere
+        self._begun = False  # he did something in this window
 
     def open(self) -> None:
         with self._turn:
@@ -184,6 +188,7 @@ class Window:
                 end_leftovers(self.profile)
                 chrome = HisChrome(self.command(self.address))
                 log.info("sign-in page: its window is open")
+                self._begun = False
                 self._chrome, self.state = chrome, "open"
                 try:
                     signed_in = self._watch(chrome)
@@ -203,10 +208,10 @@ class Window:
             log.warning("sign-in page: failed: %s", self.why)
 
     def _watch(self, chrome: HisChrome) -> bool:
-        led, told, missed = 0, False, 0
+        led, told, missed, there = 0, False, 0, 0
         library = urlsplit(self.home).hostname
         while not self._stop.wait(1):
-            if time.monotonic() - self._looked > self.idle:
+            if time.monotonic() - self._looked > (self.away if self._begun else self.idle):
                 return False
             try:
                 at, has = urlsplit(chrome.fields()["at"]), chrome.cookies(self.home)
@@ -221,10 +226,18 @@ class Window:
                 log.warning("sign-in page: Google refused this window")
             if at.scheme in ("", "about"):  # not opened yet
                 continue
-            if at.hostname in SIGN_IN_HOSTS or not has & {"SID", "__Secure-1PSID"}:
-                continue
             if at.hostname == library and not at.path.startswith("/about"):
+                # Google keeps whoever is signed out away from here, so the page tells. A cookie's
+                # name does not: with his library open, the two known ones were not there.
+                there += 1
+                if there < SETTLED:
+                    continue
+                if not has & GOOGLES:
+                    log.info("sign-in page: the library is open without the known cookies, of %d", len(has))
                 return True
+            there = 0
+            if at.hostname in SIGN_IN_HOSTS or not has & GOOGLES:
+                continue
             # Not the sign-in and not the library: a last page that this Chrome does not find, or
             # a cookie that Google no longer takes. Only the library tells which.
             if led > LEADS:
@@ -277,7 +290,7 @@ class Window:
             return False
         if key:
             chrome.key(key)
-        self._acted = True
+        self._acted = self._begun = True
         return True
 
 

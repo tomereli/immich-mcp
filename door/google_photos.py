@@ -39,7 +39,7 @@ ABOUT_HOST = "www.google.com"
 SIGN_IN_PAGE = "https://accounts.google.com/ServiceLogin?continue=" + HOME
 # What may be navigated to: the library, the sign-in, and where downloads come from.
 SIGN_IN_HOSTS = ("accounts.google.com", "accounts.google.co.il", "accounts.youtube.com")
-FILES = (".googleusercontent.com", ".usercontent.google.com")
+FILES = (".googleusercontent.com", ".usercontent.google.com", "lh3.google.com")
 # What a page may load besides: Google's own scripts, styles and fonts.
 PARTS = ("apis.google.com", "fonts.googleapis.com", ".gstatic.com")
 # Besides those, for the sign-in window, where a person sits and no search runs: the check
@@ -170,6 +170,7 @@ class GooglePhotos:
         self.seen = seen_file(profile)
         self._found: Dict[str, str] = {}  # {id: its address} for what searches returned
         self._refused: set = set()  # hosts this browser was kept from
+        self._missing: set = set()  # hosts that a page asked for and this browser does not find
 
     # ------------------------------------------------------------- the browser
 
@@ -191,8 +192,15 @@ class GooglePhotos:
             if request.redirected_from and request.is_navigation_request() and not may_open(request.url):
                 refuse(request.url)
 
+        def on_failed(request: Any) -> None:
+            host = urlsplit(request.url).hostname
+            if host and host not in self._missing and "NAME_NOT_RESOLVED" in (request.failure or ""):
+                self._missing.add(host)
+                log.info("a page asked for a host that is not found here: %s", host)
+
         context.route("**/*", on_route)
         context.on("request", on_request)
+        context.on("requestfailed", on_failed)
 
     @contextmanager
     def browser(self) -> Iterator[Any]:
@@ -200,6 +208,7 @@ class GooglePhotos:
 
         self.profile.mkdir(parents=True, exist_ok=True)
         self._refused.clear()
+        self._missing.clear()
         self.step(START_CHROME)
         with sync_playwright() as p:
             try:
@@ -222,20 +231,16 @@ class GooglePhotos:
             finally:
                 context.close()
 
-    def _signed_out(self) -> Refused:
+    def _signed_out(self, led_to: str) -> Refused:
         self.seen.unlink(missing_ok=True)
+        log.info("signed out: the library led to %s", led_to)
         return Refused(SIGN_IN, "sign-in")
-
-    def _signed_in(self, context: Any) -> None:
-        if not any(c["name"] in ("SID", "__Secure-1PSID") for c in context.cookies(HOME)):
-            raise self._signed_out()
-        self.seen.touch()
 
     def _still_there(self, page: Any) -> None:
         parts = urlsplit(page.url)
         if (parts.hostname in SIGN_IN_HOSTS or parts.path.startswith("/about")
                 or (parts.scheme == "chrome-error" and ABOUT_HOST in self._refused)):
-            raise self._signed_out()
+            raise self._signed_out(parts.hostname if parts.scheme == "https" else ABOUT_HOST)
 
     def _open(self, page: Any, url: str) -> Any:
         from playwright.sync_api import Error
@@ -251,6 +256,9 @@ class GooglePhotos:
         self._still_there(page)
         if response is None:
             raise Refused("Google Photos could not be opened from the PC.", "browser")
+        # Google keeps whoever is signed out away from the library. So the page tells, and not
+        # the names of its cookies, which were once not there though the library was open.
+        self.seen.touch()
         return response
 
     # ---------------------------------------------------------------- the search
@@ -259,7 +267,6 @@ class GooglePhotos:
              most: int) -> Dict[str, Any]:
         words = search_words(query, start, end)
         with self.browser() as context:
-            self._signed_in(context)
             page = context.new_page()
             answers: List[Any] = []
             page.on("response", lambda r: answers.append(r) if "/batchexecute" in r.url else None)
@@ -348,7 +355,6 @@ class GooglePhotos:
             raise Refused("That id is not from a recent search. Call photos_find again and use the "
                           "id it returns.")
         with self.browser() as context:
-            self._signed_in(context)
             page = context.new_page()
             self._open(page, address)
             if given not in page.url:
