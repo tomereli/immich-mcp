@@ -5,12 +5,14 @@ Google Photos or in iCloud.
     python door/photos_door.py install    once: its Python, its key, its task at logon, and
                                           the nightly check of the search (ops/nightly_photos.py)
     python door/photos_door.py sign-in    a Chrome window to sign in to Google in
+    python door/photos_door.py sign-in-page    the same window, on his phone (sign_in_page.py)
     python door/photos_door.py status     whether it answers
     python door/photos_door.py serve      what the task runs
 
 It listens on 127.0.0.1 only and answers whoever has its key, and it knows two questions:
 which photos fit (/find), and the original of one of them (/fetch). It has no way to
-delete, move or upload, and it returns no page, no address and no cookie.
+delete, move or upload, and it returns no page, no address and no cookie. Asked with its key,
+it also puts up the page he signs in to Google on, from his phone.
 
 Everything it keeps - the Chrome profile with the Google session, the key, the log - is in
 HOME_DIR, outside the repository.
@@ -71,7 +73,7 @@ def _day(value: Any) -> Optional[date]:
     return date.fromisoformat(value) if value else None
 
 
-def server(shelves: Dict[str, Any], token: str, port: int = PORT) -> ThreadingHTTPServer:
+def server(shelves: Dict[str, Any], token: str, port: int = PORT, page: Any = None) -> ThreadingHTTPServer:
     """A thread for each request: one that waits for Google keeps no other from its answer."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -95,6 +97,8 @@ def server(shelves: Dict[str, Any], token: str, port: int = PORT) -> ThreadingHT
             given = self.headers.get("Authorization", "").encode("utf-8", "replace")
             if not hmac.compare_digest(given, ("Bearer " + token).encode()):
                 return self._send(401, {"error": "The photos door refused the key.", "code": "browser"})
+            if page and self.path in ("/sign-in-page", "/sign-in-page/status"):
+                return self._page()
             try:
                 asked = json.loads(raw)
                 shelf = shelves[asked["source"]]
@@ -124,6 +128,14 @@ def server(shelves: Dict[str, Any], token: str, port: int = PORT) -> ThreadingHT
                 log.exception("%s failed", self.path)
                 return self._send(500, {"error": "The photos door failed (%s); its log on the PC "
                                                  "says why." % type(exc).__name__, "code": "item"})
+
+        def _page(self) -> None:
+            try:
+                return self._send(200, page.start() if self.path == "/sign-in-page" else page.status())
+            except Exception as exc:  # noqa: BLE001 - told by its kind
+                why = str(exc) if type(exc).__name__ == "Refused" else type(exc).__name__
+                log.warning("sign-in page: not up: %s", why)
+                return self._send(409, {"error": "The sign-in page is not up: %s." % why, "code": "page"})
 
         def _file(self, path: str, name: str) -> None:
             with open(path, "rb") as fh:
@@ -160,6 +172,7 @@ def serve() -> int:
     from apart import Apart
     from google_photos import GooglePhotos, seen_file
     from icloud_photos import ICloudPhotos
+    from sign_in_page import SignInPage, Window
 
     if not _token():
         print("not installed: run  python door/photos_door.py install")
@@ -171,7 +184,9 @@ def serve() -> int:
     log.setLevel(logging.INFO)
     google = Apart(functools.partial(GooglePhotos, _profile()), seen_file(_profile()))
     google.ready()
-    httpd = server({"google": google, "icloud": ICloudPhotos(ICLOUD_DIR)}, _token())
+    page = SignInPage(lambda: Window(_sign_in_command, _profile(), google.aside))
+    page.sweep()
+    httpd = server({"google": google, "icloud": ICloudPhotos(ICLOUD_DIR)}, _token(), page=page)
     log.info("listening on 127.0.0.1:%d", PORT)
     httpd.serve_forever()
     return 0
@@ -188,16 +203,45 @@ def _chrome() -> str:
     return found
 
 
+def _sign_in_command(address: str) -> List[str]:
+    """The profile the searches use, in an ordinary Chrome window that nothing drives."""
+    from google_photos import SIGN_IN_PARTS, resolver
+
+    return [_chrome(), "--user-data-dir=" + str(_profile()), "--no-first-run",
+            "--no-default-browser-check", "--disable-extensions", resolver(SIGN_IN_PARTS),
+            "--app=" + address]
+
+
 def sign_in() -> int:
-    """The same profile in an ordinary Chrome window that nothing drives."""
-    from google_photos import SIGN_IN_PAGE, resolver, seen_file
+    from google_photos import SIGN_IN_PAGE, seen_file
 
     seen_file(_profile()).unlink(missing_ok=True)  # until a search sees the sign-in
     print("A Chrome window opens. Sign in to Google there; when your photos show, close it.")
-    subprocess.run([_chrome(), "--user-data-dir=" + str(_profile()), "--no-first-run",
-                    "--no-default-browser-check", "--disable-extensions", resolver(),
-                    "--app=" + SIGN_IN_PAGE], check=False)
+    subprocess.run(_sign_in_command(SIGN_IN_PAGE), check=False)
     return 0
+
+
+def _asked(path: str) -> Dict[str, Any]:
+    request = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), b"{}",
+                                     {"Authorization": "Bearer " + _token()})
+    try:
+        with urllib.request.urlopen(request, timeout=300) as said:
+            return json.load(said)
+    except urllib.error.HTTPError as exc:
+        try:
+            return {"error": json.load(exc)["error"]}
+        except (ValueError, KeyError, TypeError):
+            return {"error": "The door answered HTTP %d." % exc.code}
+    except OSError:
+        return {"error": "The photos door does not answer."}
+
+
+def sign_in_page() -> int:
+    """Has the running door put the page up. The page's address names this PC, so it is not
+    printed: https, this PC's name on the tailnet, and the port."""
+    said = _asked("/sign-in-page")
+    print(json.dumps(said))
+    return 0 if said.get("up") else 1
 
 
 def _literal(text: str) -> str:
@@ -263,14 +307,17 @@ def status() -> int:
     except OSError:
         said = "nothing answers"
     print("127.0.0.1:%d: %s" % (PORT, said))
+    if said == "it answers":
+        print("sign-in page: %s" % json.dumps(_asked("/sign-in-page/status")))
     return 0 if said == "it answers" else 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("verb", choices=["install", "sign-in", "status", "serve"])
+    parser.add_argument("verb", choices=["install", "sign-in", "sign-in-page", "status", "serve"])
     verb = parser.parse_args(argv).verb
-    return {"install": install, "sign-in": sign_in, "status": status, "serve": serve}[verb]()
+    return {"install": install, "sign-in": sign_in, "sign-in-page": sign_in_page,
+            "status": status, "serve": serve}[verb]()
 
 
 if __name__ == "__main__":

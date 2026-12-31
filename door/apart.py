@@ -13,8 +13,9 @@ import os
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
 from google_photos import SIGN_IN, START_CHROME
 from refused import Refused
@@ -87,6 +88,15 @@ class Apart:
     def close(self) -> None:
         with self._one:
             self._end()
+
+    @contextmanager
+    def aside(self) -> Iterator[None]:
+        """The profile is free meanwhile, for the sign-in window. A question waits for it, or is
+        told that Google is not signed in."""
+        with self._one:
+            self._end()
+            yield
+            self._start()
 
     def _start(self) -> None:
         if self._process is not None and self._process.is_alive():

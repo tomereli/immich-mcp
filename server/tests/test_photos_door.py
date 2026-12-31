@@ -321,7 +321,14 @@ def test_the_sign_in_window_opens_where_its_resolver_lets_it(monkeypatch, tmp_pa
     assert photos_door.sign_in() == 0
     opened = ran[0][-1].removeprefix("--app=")
     assert opened.startswith("https://accounts.google.com/") and opened.endswith(google_photos.HOME)
-    assert google_photos.may_open(opened) and google_photos.resolver() in ran[0]
+    assert google_photos.may_open(opened)
+    assert google_photos.resolver(google_photos.SIGN_IN_PARTS) in ran[0]
+
+
+def test_only_the_sign_in_window_finds_what_the_sign_in_needs_besides():
+    search, window = google_photos.resolver(), google_photos.resolver(google_photos.SIGN_IN_PARTS)
+    assert "EXCLUDE www.google.com" in window and "www.google.com" not in search
+    assert window.startswith(search) and "MAP * ~NOTFOUND" in window
 
 
 def test_signed_out_says_to_sign_in_before_anything_is_opened(google):

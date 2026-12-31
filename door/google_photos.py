@@ -42,6 +42,9 @@ SIGN_IN_HOSTS = ("accounts.google.com", "accounts.google.co.il", "accounts.youtu
 FILES = (".googleusercontent.com", ".usercontent.google.com")
 # What a page may load besides: Google's own scripts, styles and fonts.
 PARTS = ("apis.google.com", "fonts.googleapis.com", ".gstatic.com")
+# Besides those, for the sign-in window, where a person sits and no search runs: the check
+# that Google's sign-in page loads, its waiting for a yes on a phone, and what it may ask last.
+SIGN_IN_PARTS = ("www.google.com", "gds.google.com", "myaccount.google.com", ".clients6.google.com")
 
 FIND_SECONDS = 60.0
 FIRST_RESULT_SECONDS = 15.0
@@ -71,10 +74,10 @@ def may_open(url: str) -> bool:
     return _at(url, (LIBRARY,) + SIGN_IN_HOSTS + FILES)
 
 
-def resolver() -> str:
-    """Chrome's switch for a resolver that finds only these hosts."""
+def resolver(more: tuple = ()) -> str:
+    """Chrome's switch for a resolver that finds only these hosts, and `more`."""
     known = ["*" + h if h.startswith(".") else h
-             for h in (LIBRARY,) + SIGN_IN_HOSTS + FILES + PARTS]
+             for h in (LIBRARY,) + SIGN_IN_HOSTS + FILES + PARTS + more]
     return "--host-resolver-rules=" + ", ".join(["MAP * ~NOTFOUND"] + ["EXCLUDE " + h for h in known])
 
 
