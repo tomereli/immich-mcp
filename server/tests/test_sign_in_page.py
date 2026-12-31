@@ -381,7 +381,7 @@ def test_he_signs_in_from_a_phone_sized_page(fake_google, tmp_path, caplog):
                 sent.setdefault("origin", "https://" + HOST)
             try:
                 status, headers, body = ask(at.path + ("?" + at.query if at.query else ""),
-                                            asked.post_data if asked.method == "POST" else None, **sent)
+                                            asked.post_data_buffer if asked.method == "POST" else None, **sent)
                 route.fulfill(status=status, headers=headers, body=body)
             except Exception:  # noqa: BLE001 - the page is closing
                 pass
