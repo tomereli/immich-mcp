@@ -6,6 +6,7 @@ nothing reaches the internet. The browser tests need Playwright and Chrome, whic
 """
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import http.client
 import http.server
@@ -381,13 +382,23 @@ def test_the_log_names_the_session_cookies_and_not_what_is_in_them(google, caplo
     google.door.tap = with_cookies
     with pytest.raises(Refused):
         google.door.find("masha", None, None, 5)
+<<<<<<< HEAD
     assert ("its session cookies: SID __Secure-1PSIDTS, of 3 cookies; that outlast Chrome: "
             "__Secure-1PSIDTS, of 1 cookies") in caplog.text
+=======
+    for when in ("opens", "closes"):
+        assert ("Chrome %s with session cookies: SID __Secure-1PSIDTS, of 3 cookies; that outlast "
+                "Chrome: __Secure-1PSIDTS, of 1 cookies" % when) in caplog.text
+>>>>>>> claude/photos-chrome-keeps-the-sign-in
     assert "SECRET" not in caplog.text and "OTHER" not in caplog.text
 
 
 def test_the_searches_run_in_the_chrome_of_the_sign_in(google, monkeypatch, tmp_path):
+<<<<<<< HEAD
     """Google ties a sign-in to its browser: the same switches, and none of Playwright's own."""
+=======
+    """Google ties a sign-in to its browser: the same switches. That it is driven stays said."""
+>>>>>>> claude/photos-chrome-keeps-the-sign-in
     monkeypatch.setattr(photos_door, "HOME_DIR", tmp_path)
     monkeypatch.setattr(photos_door, "_chrome", lambda: "chrome")
     from playwright.sync_api import BrowserType
@@ -400,13 +411,87 @@ def test_the_searches_run_in_the_chrome_of_the_sign_in(google, monkeypatch, tmp_
 
     monkeypatch.setattr(BrowserType, "launch_persistent_context", launched)
     with google.door.browser() as context:
+<<<<<<< HEAD
         agent = context.new_page().evaluate("navigator.userAgent")
+=======
+        page = context.new_page()
+        agent, driven = page.evaluate("[navigator.userAgent, navigator.webdriver]")
+    assert driven is True and "--enable-automation" in given["args"]
+>>>>>>> claude/photos-chrome-keeps-the-sign-in
     assert given["ignore_default_args"] is True and given["headless"] is False
     window = set(photos_door._sign_in_command("x")[2:-2])
     assert window == set(google_photos.same_chrome(tmp_path)[1:]) and window <= set(given["args"])
     assert "Headless" not in agent or "--headless=new" in given["args"]
 
 
+<<<<<<< HEAD
+=======
+class WebAccount(http.server.BaseHTTPRequestHandler):
+    """What Chrome itself asks Google about the account that is signed in on a page."""
+
+    # ListAccountsResponse, one account: its address (3), a valid session (9), its id (10)
+    ACCOUNTS = base64.b64encode(b"\x0a\x12" b"\x1a\x09me@x.test" b"\x48\x01" b"\x52\x03123").decode()
+
+    def do_GET(self):
+        self.server.asked.append(self.path.split("?")[0])
+        self.send_response(200)
+        if self.path == "/signed-in":
+            for name in ("SID", "SAPISID"):
+                self.send_header("Set-Cookie", name + "=made-up; Path=/; Max-Age=9999")
+        body = self.ACCOUNTS if self.path.startswith("/ListAccounts") else "Google"
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.do_GET()
+
+    def log_message(self, *_):
+        pass
+
+
+def _signs_out(profile: Path, switches: list[str], wait: float) -> tuple[bool, list[str]]:
+    """Whether this Chrome signs a page's account out by itself, and all it asked."""
+    from playwright.sync_api import sync_playwright
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), WebAccount) as server:
+        server.asked = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        at = "http://127.0.0.1:%d/" % server.server_port
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                str(profile), channel="chrome", headless=False, ignore_default_args=True,
+                args=switches + [google_photos.resolver(("127.0.0.1",)), "--gaia-url=" + at,
+                                 "--enable-automation", "--remote-debugging-pipe",
+                                 *google_photos._without_a_screen(), "about:blank"])
+            try:
+                context.new_page().goto(at + "signed-in")
+                until = time.monotonic() + wait
+                while time.monotonic() < until and "/Logout" not in server.asked:
+                    time.sleep(0.2)
+            finally:
+                context.close()
+        server.shutdown()
+        return "/Logout" in server.asked, server.asked
+
+
+def test_chrome_does_not_sign_the_page_out_by_itself(tmp_path):
+    """Chrome wants a page's account for itself too. When it cannot have it, as here, where its
+    token's host is not found, it signs the page out. The switch ends that."""
+    pytest.importorskip("playwright")
+    switches = google_photos.same_chrome(tmp_path / "with")
+    without = [s for s in google_photos.same_chrome(tmp_path / "without") if "browser-signin" not in s]
+    assert len(without) == len(switches) - 1
+    gone, asked = _signs_out(tmp_path / "without", without, 40)
+    if not gone:
+        pytest.skip("this Chrome does not do it without the switch either: %s" % asked)
+    gone, asked = _signs_out(tmp_path / "with", switches, 20)
+    assert not gone, asked
+
+
+>>>>>>> claude/photos-chrome-keeps-the-sign-in
 def test_a_host_that_a_page_misses_is_logged_once_and_by_its_name(google, caplog):
     caplog.set_level("INFO")
     google.page = PAGE + "".join('<img src="https://pictures.example/%d?SECRET">' % n for n in (1, 2))

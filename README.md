@@ -146,8 +146,14 @@ photos_bring(source="google", ids=["..."], album="Film")
 `door/photos_door.py` does the searching and downloading. It runs on the PC, outside the container, listens on `127.0.0.1:3105`, and answers only whoever has its key. It opens Chrome only while it answers, in a window on the PC, with a profile of its own:
 
 - Only `photos.google.com` and Google's sign-in and download hosts can be opened. Every navigation is checked, a refused one is logged, and Chrome runs with a resolver that finds no other host.
+<<<<<<< HEAD
 - The profile with the Google session, the key and the log are in `~/.immich-photos-door`, outside the repository. No answer has a page, an address or a cookie in it, and the log has only host names and, when a session is gone, the names of its cookies.
 - Google ties a sign-in to the browser it was made in. So searches run in the same ordinary Chrome as the sign-in window, with the same switches (`same_chrome`), and not in the headless one with Playwright's own.
+=======
+- The profile with the Google session, the key and the log are in `~/.immich-photos-door`, outside the repository. No answer has a page, an address or a cookie in it, and the log has only host names and, before and after each search, the names of the session's cookies.
+- Google ties a sign-in to the browser it was made in. So searches run in the same ordinary Chrome as the sign-in window, with the same switches (`same_chrome`), and not in the headless one with Playwright's own. What differs is `--enable-automation`: a search is driven by a program, and its Chrome says so to every site (`navigator.webdriver`). If Google turns such a browser away, that is its answer.
+- Chrome's own setting "Allow Chrome sign-in" is off in both (`--allow-browser-signin=false`). With it on, Chrome asks for a token of its own for the account that signs in on a page. The token's host is not found here, and a Chrome without one signs the page's account out.
+>>>>>>> claude/photos-chrome-keeps-the-sign-in
 
 Set it up once, on the PC, in PowerShell. It needs Chrome and Python 3.12 or later:
 
