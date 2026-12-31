@@ -80,7 +80,8 @@ PHOTOS_TIMEOUT = 200.0
 # A search that has results for as long as his library does.
 PHOTOS_QUERY = os.environ.get("IMMICH_MCP_PHOTOS_QUERY", "").strip() or "December 2025"
 # How the tool's answer begins when what is missing is for a person to do.
-FOR_A_PERSON = ("Google sign-in is needed", "The photos door is not set up")
+FOR_A_PERSON = "The photos door is not set up"
+SIGNED_OUT = "Google Photos is not signed in on the PC"
 BUSY = 3
 PROTOCOL = "2025-06-18"
 WRONG_TOKEN = "verify-wrong-token-0000"
@@ -329,8 +330,11 @@ def ask_photos(server: Server) -> tuple[str, str]:
     if text.startswith(FOR_A_PERSON):
         return "", text[:200]
     try:
-        hits = json.loads(text)["hits"]
-    except (ValueError, KeyError, TypeError):
+        said = json.loads(text)
+        if said.get("signed_in") is False:
+            return "", SIGNED_OUT
+        hits = said["hits"]
+    except (ValueError, KeyError, TypeError, AttributeError):
         return text[:200] or "no answer", ""
     if not any(hit.get("taken_at") for hit in hits):
         return "%r found nothing with a capture time" % PHOTOS_QUERY, ""

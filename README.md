@@ -158,9 +158,11 @@ python ops\autodeploy.py
 
 `install` makes a Python environment and a key, and a scheduled task that starts the door at logon. `sign-in` opens an ordinary Chrome window with that profile: sign in to Google, wait for the photos to show, and close it. In that window other hosts are not found, but nothing is logged. The deploy gives the container the address and the key, also when its build is live already. Every deploy of a new build restarts the door.
 
-When Google asks to sign in again, both tools answer "Google sign-in is needed in the photos browser on the PC". Run `sign-in` again.
+When Google asks to sign in again, both tools answer "Google Photos is not signed in on the PC", `photos_find` as `{"signed_in": false, "error": ...}`. Run `sign-in` again. Until a search has seen a sign-in, a Chrome that does not start within 20 seconds is answered the same way, because its sign-in window may be open.
 
-`ops/verify.py` runs one known search (`IMMICH_MCP_PHOTOS_QUERY`, "December 2025") and is red when no hit with a time comes back, so a change of Google's page shows. A deploy leaves that check out. `install` also registers a task that asks it every night (`ops/nightly_photos.py`, 03:30, or when the PC next wakes). When it is red, one issue is opened in this repository, or the open one gets a comment. The text is the check's sentence, with no hit, id or result.
+The browser runs in a process of its own. One that is late is ended with its Chrome, and the answer names the step it was on: start Chrome, open the page, search, read the results or download.
+
+`ops/verify.py` runs one known search (`IMMICH_MCP_PHOTOS_QUERY`, "December 2025") and is red when no hit with a time comes back, so a change of Google's page shows. A deploy leaves that check out. `install` also registers a task that asks it every night (`ops/nightly_photos.py`, 03:30, or when the PC next wakes). When it is red, one issue is opened in this repository, or the open one gets a comment. The text is the check's sentence, with no hit, id or result. A door that is not signed in is not red: it has one issue of its own, commented on every night it lasts, closed by the first green search and opened again if it comes back.
 
 ---
 

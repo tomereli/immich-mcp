@@ -19,7 +19,8 @@ from PIL import Image
 TOKEN = "door-secret"
 ALBUM = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 A, B, C = "AF1QipPhotoA", "AF1QipVideoB", "AF1QipPhotoC"
-SIGN_IN = "Google sign-in is needed in the photos browser on the PC"
+SIGN_IN = "Google Photos is not signed in on the PC"
+SIGNED_OUT = {"error": SIGN_IN, "code": "sign-in", "signed_in": False}
 
 
 def _picture() -> str:
@@ -200,9 +201,16 @@ def test_what_cannot_be_searched_is_refused_and_the_door_is_not_asked(server, do
 
 
 def test_an_expired_session_is_one_sentence(server, immich, door):
-    door.refuse = {"error": SIGN_IN, "code": "sign-in"}
+    door.refuse = SIGNED_OUT
     [text] = _find(server)
-    assert text.text == SIGN_IN
+    assert json.loads(text.text) == {"signed_in": False, "error": SIGN_IN}
+
+
+def test_a_late_door_is_its_own_sentence_with_the_step(server, immich, door):
+    late = "The photos door timed out on the PC at the step: search."
+    door.refuse = {"error": late, "code": "browser"}
+    [text] = _find(server)
+    assert text.text == late
 
 
 def test_no_door_says_so(load_server, monkeypatch):
@@ -292,7 +300,7 @@ def test_a_session_that_expires_before_anything_came_is_one_sentence(server, imm
 
     async def both():
         await server.photos_find(source=server.PhotoSource.GOOGLE, query="masha")
-        door.refuse = {"error": SIGN_IN, "code": "sign-in"}
+        door.refuse = SIGNED_OUT
         return await server.photos_bring(source=server.PhotoSource.GOOGLE, ids=[A, B])
 
     assert asyncio.run(both()) == SIGN_IN
