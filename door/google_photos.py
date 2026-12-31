@@ -39,7 +39,7 @@ ABOUT_HOST = "www.google.com"
 SIGN_IN_PAGE = "https://accounts.google.com/ServiceLogin?continue=" + HOME
 # What may be navigated to: the library, the sign-in, and where downloads come from.
 SIGN_IN_HOSTS = ("accounts.google.com", "accounts.google.co.il", "accounts.youtube.com")
-FILES = (".googleusercontent.com", ".usercontent.google.com")
+FILES = (".googleusercontent.com", ".usercontent.google.com", "lh3.google.com")
 # What a page may load besides: Google's own scripts, styles and fonts.
 PARTS = ("apis.google.com", "fonts.googleapis.com", ".gstatic.com")
 # Besides those, for the sign-in window, where a person sits and no search runs: the check
@@ -50,6 +50,7 @@ FIND_SECONDS = 60.0
 FIRST_RESULT_SECONDS = 15.0
 QUIET_ROUNDS = 3  # scrolls that bring nothing before the results are taken to be at their end
 DOWNLOAD_START_MS = 20_000
+PASSING_MS = 10_000  # for Google's sign-in to lead back by itself, as it does to renew a session
 REMEMBERED = 2000
 
 VIDEO_KEY = "76647426"  # in an item's trailing dict when the item is a video
@@ -79,6 +80,19 @@ def resolver(more: tuple = ()) -> str:
     known = ["*" + h if h.startswith(".") else h
              for h in (LIBRARY,) + SIGN_IN_HOSTS + FILES + PARTS + more]
     return "--host-resolver-rules=" + ", ".join(["MAP * ~NOTFOUND"] + ["EXCLUDE " + h for h in known])
+
+
+def same_chrome(profile: Path) -> List[str]:
+    """The switches of the sign-in window and of the searches alike. Google ties a sign-in to
+    the browser it was made in, so what searches is that same ordinary Chrome."""
+    return ["--user-data-dir=" + str(profile), "--no-first-run", "--no-default-browser-check",
+            "--disable-extensions"]
+
+
+def session_cookies(names: Any) -> str:
+    """For the log: which cookies of a Google session there are, by name, never what is in them."""
+    names = set(names)
+    return "%s, of %d cookies" % (" ".join(sorted(n for n in names if "SID" in n)) or "none", len(names))
 
 
 def search_words(query: Optional[str], start: Optional[date], end: Optional[date]) -> str:
@@ -157,9 +171,18 @@ def data_in(text: str) -> List[Any]:
     return found
 
 
+def _without_a_screen() -> List[str]:
+    """The PC has one. Where the tests run there may be none."""
+    return [] if os.name == "nt" or os.environ.get("DISPLAY") else ["--headless=new"]
+
+
 def seen_file(profile: Path) -> Path:
     """There while the last thing known of this profile is that it is signed in."""
     return Path(profile).parent / "signed-in"
+
+
+class _LedBack(Exception):
+    """Google's sign-in took the page and gave the library back. It is to be opened again."""
 
 
 class GooglePhotos:
@@ -170,6 +193,8 @@ class GooglePhotos:
         self.seen = seen_file(profile)
         self._found: Dict[str, str] = {}  # {id: its address} for what searches returned
         self._refused: set = set()  # hosts this browser was kept from
+        self._missing: set = set()  # hosts that a page asked for and this browser does not find
+        self._way: List[str] = []  # hosts that pages were led through, in order
 
     # ------------------------------------------------------------- the browser
 
@@ -187,12 +212,23 @@ class GooglePhotos:
             return route.fallback()
 
         def on_request(request: Any) -> None:
+            if request.is_navigation_request():
+                host = urlsplit(request.url).hostname or ""
+                if self._way[-1:] != [host]:
+                    self._way.append(host)
             # A redirect passes no route. The resolver stops it, and this writes it down.
             if request.redirected_from and request.is_navigation_request() and not may_open(request.url):
                 refuse(request.url)
 
+        def on_failed(request: Any) -> None:
+            host = urlsplit(request.url).hostname
+            if host and host not in self._missing and "NAME_NOT_RESOLVED" in (request.failure or ""):
+                self._missing.add(host)
+                log.info("a page asked for a host that is not found here: %s", host)
+
         context.route("**/*", on_route)
         context.on("request", on_request)
+        context.on("requestfailed", on_failed)
 
     @contextmanager
     def browser(self) -> Iterator[Any]:
@@ -200,14 +236,24 @@ class GooglePhotos:
 
         self.profile.mkdir(parents=True, exist_ok=True)
         self._refused.clear()
+        self._missing.clear()
+        self._way.clear()
         self.step(START_CHROME)
         with sync_playwright() as p:
             try:
+                # Without Playwright's own switches, which make another browser of it: headless,
+                # and with parts of Chrome turned off that keep a session alive.
                 context = p.chromium.launch_persistent_context(
-                    str(self.profile), channel="chrome", headless=True, accept_downloads=True,
+                    str(self.profile), channel="chrome", headless=False, accept_downloads=True,
                     service_workers="block", locale="en-US",
-                    viewport={"width": 1600, "height": 2400}, args=[resolver()],
-                    chromium_sandbox=os.name == "nt", timeout=60_000)
+                    viewport={"width": 1600, "height": 2400}, ignore_default_args=True,
+                    args=same_chrome(self.profile) + [
+                        resolver(), "--remote-debugging-pipe",
+                        # The page is drawn, and scrolls, also while something covers the window.
+                        "--disable-features=CalculateNativeWinOcclusion",
+                        "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+                        "--hide-crash-restore-bubble", *_without_a_screen(), "about:blank"],
+                    timeout=60_000)
             except Error as exc:
                 log.warning("Chrome did not start: %s", exc)
                 if not self.seen.exists():  # its sign-in window may be open and waiting
@@ -222,20 +268,45 @@ class GooglePhotos:
             finally:
                 context.close()
 
-    def _signed_out(self) -> Refused:
+    def _signed_out(self, page: Any, led_to: str) -> Refused:
+        from playwright.sync_api import Error
+
         self.seen.unlink(missing_ok=True)
+        log.info("signed out: the library led to %s, by %s", led_to, " > ".join(self._way))
+        try:
+            there = page.context.cookies([HOME, SIGN_IN_PAGE])
+            log.info("its session cookies: %s; that outlast Chrome: %s",
+                     session_cookies(c["name"] for c in there),
+                     session_cookies(c["name"] for c in there if c["expires"] > 0))
+        except Error:
+            pass
         return Refused(SIGN_IN, "sign-in")
 
-    def _signed_in(self, context: Any) -> None:
-        if not any(c["name"] in ("SID", "__Secure-1PSID") for c in context.cookies(HOME)):
-            raise self._signed_out()
-        self.seen.touch()
-
     def _still_there(self, page: Any) -> None:
+        from playwright.sync_api import Error
+
         parts = urlsplit(page.url)
+        if parts.hostname in SIGN_IN_HOSTS:
+            try:
+                page.wait_for_url(lambda at: urlsplit(at).hostname == LIBRARY, wait_until="commit",
+                                  timeout=PASSING_MS)
+            except Error:
+                pass
+            else:
+                raise _LedBack()
         if (parts.hostname in SIGN_IN_HOSTS or parts.path.startswith("/about")
                 or (parts.scheme == "chrome-error" and ABOUT_HOST in self._refused)):
-            raise self._signed_out()
+            raise self._signed_out(page, parts.hostname if parts.scheme == "https" else ABOUT_HOST)
+
+    def _twice(self, page: Any, do: Callable[[], Any]) -> Any:
+        """`do`, and once more when Google's sign-in led back by itself in the middle of it:
+        what it led to may be another page than the one asked for."""
+        for _ in range(2):
+            try:
+                return do()
+            except _LedBack:
+                log.info("Google's sign-in led back to the library by itself")
+        raise self._signed_out(page, SIGN_IN_HOSTS[0])
 
     def _open(self, page: Any, url: str) -> Any:
         from playwright.sync_api import Error
@@ -243,7 +314,7 @@ class GooglePhotos:
         self.step(OPEN_PAGE)
         try:
             response = page.goto(url, wait_until="commit", timeout=45_000)
-            self._still_there(page)  # a sign-in page is not waited for
+            self._still_there(page)
             page.wait_for_load_state("domcontentloaded", timeout=45_000)
         except Error as exc:
             log.warning("a page did not open: %s", exc)
@@ -251,6 +322,9 @@ class GooglePhotos:
         self._still_there(page)
         if response is None:
             raise Refused("Google Photos could not be opened from the PC.", "browser")
+        # Google keeps whoever is signed out away from the library. So the page tells, and not
+        # the names of its cookies, which were once not there though the library was open.
+        self.seen.touch()
         return response
 
     # ---------------------------------------------------------------- the search
@@ -259,13 +333,17 @@ class GooglePhotos:
              most: int) -> Dict[str, Any]:
         words = search_words(query, start, end)
         with self.browser() as context:
-            self._signed_in(context)
             page = context.new_page()
             answers: List[Any] = []
             page.on("response", lambda r: answers.append(r) if "/batchexecute" in r.url else None)
-            answers.insert(0, self._open(page, HOME + "search/" + quote(words, safe="") + "?hl=en"))
-            self.step(SEARCH)
-            hits, more = self._results(page, answers, start, end, most)
+
+            def search() -> tuple:
+                answers.clear()
+                answers.insert(0, self._open(page, HOME + "search/" + quote(words, safe="") + "?hl=en"))
+                self.step(SEARCH)
+                return self._results(page, answers, start, end, most)
+
+            hits, more = self._twice(page, search)
             shown = context.new_page()
             said = [{"id": given, "taken_at": item.taken_at, "type": "video" if item.video else "photo",
                      "picture": self._picture(shown, item)} for given, item in hits]
@@ -348,27 +426,29 @@ class GooglePhotos:
             raise Refused("That id is not from a recent search. Call photos_find again and use the "
                           "id it returns.")
         with self.browser() as context:
-            self._signed_in(context)
             page = context.new_page()
-            self._open(page, address)
-            if given not in page.url:
-                raise Refused("Google Photos did not open that item; it may be gone.")
-            try:
-                page.wait_for_load_state("load", timeout=20_000)
-            except Late:
-                pass
-            self.step(DOWNLOAD)
-            for _ in range(3):  # the shortcut does nothing until the viewer is ready
-                self._still_there(page)
+
+            def start() -> Any:
+                self._open(page, address)
+                if given not in page.url:
+                    self._still_there(page)
+                    raise Refused("Google Photos did not open that item; it may be gone.")
                 try:
-                    with page.expect_download(timeout=DOWNLOAD_START_MS) as started:
-                        page.keyboard.press("Shift+KeyD")
-                    break
+                    page.wait_for_load_state("load", timeout=20_000)
                 except Late:
-                    continue
-            else:
+                    pass
+                self.step(DOWNLOAD)
+                for _ in range(3):  # the shortcut does nothing until the viewer is ready
+                    self._still_there(page)
+                    try:
+                        with page.expect_download(timeout=DOWNLOAD_START_MS) as started:
+                            page.keyboard.press("Shift+KeyD")
+                        return started.value
+                    except Late:
+                        continue
                 raise Refused("Google did not start the download.")
-            download = started.value
+
+            download = self._twice(page, start)
             source = download.url.removeprefix("blob:")
             if not may_open(source):
                 download.cancel()

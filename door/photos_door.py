@@ -6,7 +6,7 @@ Google Photos or in iCloud.
                                           the nightly check of the search (ops/nightly_photos.py)
     python door/photos_door.py sign-in    a Chrome window to sign in to Google in
     python door/photos_door.py sign-in-page    the same window, on his phone (sign_in_page.py)
-    python door/photos_door.py status     whether it answers
+    python door/photos_door.py status     whether it answers, and the end of its log
     python door/photos_door.py serve      what the task runs
 
 It listens on 127.0.0.1 only and answers whoever has its key, and it knows two questions:
@@ -205,11 +205,9 @@ def _chrome() -> str:
 
 def _sign_in_command(address: str) -> List[str]:
     """The profile the searches use, in an ordinary Chrome window that nothing drives."""
-    from google_photos import SIGN_IN_PARTS, resolver
+    from google_photos import SIGN_IN_PARTS, resolver, same_chrome
 
-    return [_chrome(), "--user-data-dir=" + str(_profile()), "--no-first-run",
-            "--no-default-browser-check", "--disable-extensions", resolver(SIGN_IN_PARTS),
-            "--app=" + address]
+    return [_chrome(), *same_chrome(_profile()), resolver(SIGN_IN_PARTS), "--app=" + address]
 
 
 def sign_in() -> int:
@@ -295,6 +293,15 @@ def install() -> int:
     return 0
 
 
+def _last_lines(most: int = 15) -> List[str]:
+    """The end of the log, which holds no address, only hosts. One line for each thing told."""
+    try:
+        told = (HOME_DIR / "door.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [line[:200] for line in told if re.match(r"\d{4}-\d\d-\d\d ", line)][-most:]
+
+
 def status() -> int:
     """Asks what the door does not know, so no browser opens."""
     request = urllib.request.Request("http://127.0.0.1:%d/status" % PORT, b"{}",
@@ -309,6 +316,7 @@ def status() -> int:
     print("127.0.0.1:%d: %s" % (PORT, said))
     if said == "it answers":
         print("sign-in page: %s" % json.dumps(_asked("/sign-in-page/status")))
+    print("\n".join(["the log's last lines:"] + _last_lines()))
     return 0 if said == "it answers" else 1
 
 

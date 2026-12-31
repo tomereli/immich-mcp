@@ -80,6 +80,11 @@ def test_a_browser_that_hangs_before_any_sign_in_was_seen_is_not_signed_in(door)
     assert said.value.code == "sign-in" and time.monotonic() - began < 15
 
 
+def test_a_browser_that_hangs_later_says_its_step_also_before_a_sign_in_was_seen(door):
+    with pytest.raises(Refused, match="timed out on the PC at the step: search"):
+        door(find_seconds=5, unseen_seconds=2).find("search")
+
+
 @pytest.mark.parametrize("step", ["start Chrome", "open the page", "search", "read the results"])
 def test_a_late_question_says_its_step_and_the_next_is_answered(door, step):
     door.seen.touch()
