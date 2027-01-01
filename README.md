@@ -39,7 +39,7 @@ you: "has the hoya put out new growth since June?"
 | `immich_upload_image` | add an image and file it under an album **by name**, created if absent | full |
 | `immich_sync_google_album` | pull a **shared** Google Photos album into Immich and mirror it into an album, additively; with no url, re-sync every album synced before. Fetches only Google Photos hosts, every redirect checked | full |
 | `immich_sync_status` | a long sync's job: progress, result or failure; and the remembered albums | full |
-| `photos_find` | look in Google Photos, by its own search, or in the PC's iCloud Photos folder, by date: up to 40 hits with their time, whether Immich has them, and one numbered image - see [Photos that are not in Immich yet](#photos-that-are-not-in-immich-yet) | full |
+| `photos_find` | look in Google Photos, by its own search, or in the PC's iCloud Photos folder, by date: up to 40 hits at a time, each with its time and whether Immich has it, and one numbered image - see [Photos that are not in Immich yet](#photos-that-are-not-in-immich-yet) | full |
 | `photos_bring` | download only the chosen ones, at original quality, and upload them to Immich with their time | full |
 | `immich_create_album` | create an empty album | full |
 | `immich_add_to_album` | add existing assets to an album | full |
@@ -136,6 +136,7 @@ photos_bring(source="google", ids=["..."], album="Film")
   -> {"items": [{"id", "status": "uploaded"|"already there"|"failed", "asset_id"}], ...}
 ```
 
+- **More than 40.** `skip` passes over the results already returned for the same question: 40, then 80, until `more` is false.
 - **Google Photos.** Its API cannot search a library, so the search runs in its web page: people, places, things and dates, over what is in the library. The download is the page's own.
 - **iCloud.** The folder iCloud for Windows keeps, `Pictures\iCloud Photos\Photos`, by date only. Listing downloads nothing; reading a chosen file is what makes Windows fetch it. The time is the file's, and a file that is not on the PC has a picture only if Windows holds a thumbnail of it.
 - **Twice.** An item is not uploaded again when Immich has an asset of its type within a second of it, or its bytes. A live photo that Google sends as a zip becomes a live photo in Immich.

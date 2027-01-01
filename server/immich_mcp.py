@@ -5815,6 +5815,9 @@ async def photos_find(
     date_to: Annotated[Optional[str], Field(description="The last day, included.")] = None,
     max: Annotated[int, Field(  # noqa: A002
         description="How many to return (1-40).", ge=1, le=PHOTOS_MAX)] = 24,
+    skip: Annotated[int, Field(
+        description="How many results to pass over: for the next ones, as many as were already "
+                    "returned for the same question.", ge=0, le=PHOTOS_REMEMBERED)] = 0,
 ) -> list:
     """Look for photos and videos that may not be in Immich yet, where they are.
 
@@ -5829,7 +5832,7 @@ async def photos_find(
     Returns:
         list: a TextContent with JSON {"hits": [{"n": int, "id": str, "taken_at": str,
         "type": "photo"|"video", "in_immich": asset id or null}], "more": true when there
-        may be others - narrow the dates}, then an ImageContent with the same numbers. Or
+        may be others - ask again with skip}, then an ImageContent with the same numbers. Or
         one TextContent: JSON {"signed_in": false, "error": str} when a person has to sign
         in to Google on the PC, else a sentence saying what is wrong.
     """
@@ -5848,7 +5851,7 @@ async def photos_find(
         elif not (words or first or last):
             raise PhotosRefused("Give a query or a date to search for.")
         async with _ask_door("/find", {"source": source.value, "query": words, "date_from": first,
-                                       "date_to": last, "max": max}, _DOOR_FIND) as resp:
+                                       "date_to": last, "max": max, "skip": skip}, _DOOR_FIND) as resp:
             await resp.aread()
             said = resp.json()
         hits = said["hits"]

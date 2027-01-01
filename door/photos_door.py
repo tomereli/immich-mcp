@@ -104,7 +104,8 @@ def server(shelves: Dict[str, Any], token: str, port: int = PORT, page: Any = No
                 shelf = shelves[asked["source"]]
                 if self.path == "/find":
                     question = (asked.get("query"), _day(asked.get("date_from")),
-                                _day(asked.get("date_to")), int(asked["max"]))
+                                _day(asked.get("date_to")), int(asked["max"]),
+                                int(asked.get("skip") or 0))
                 elif self.path == "/fetch":
                     question = (str(asked["id"]),)
                 else:
