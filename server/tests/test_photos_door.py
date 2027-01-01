@@ -120,6 +120,8 @@ def test_the_folder_is_listed_by_day_without_reading_a_file(cloud, monkeypatch):
         dt.datetime(2026, 12, 18, 0, 0, 5).astimezone()
     assert said["more"] is False
     assert cloud.find(None, DAY, DAY, 1)["more"] is True
+    said = cloud.find(None, DAY, DAY, 1, 1)
+    assert [h["id"] for h in said["hits"]] == ["IMG_2.MOV"] and said["more"] is False
 
 
 def test_a_placeholder_is_told_from_a_file_that_is_here():
@@ -164,10 +166,11 @@ class Shelf:
         self.tmp_path = tmp_path
         self.fail = None
 
-    def find(self, query, start, end, most):
+    def find(self, query, start, end, most, skip):
         if self.fail:
             raise self.fail
-        return {"hits": [{"id": "x", "query": query, "from": str(start), "most": most}], "more": False}
+        return {"hits": [{"id": "x", "query": query, "from": str(start), "most": most,
+                          "skip": skip}], "more": False}
 
     def fetch(self, given, folder):
         path = Path(folder) / "download"
@@ -203,7 +206,9 @@ def test_the_door_answers_on_loopback_and_to_its_token_only(asked):
     assert asked("/find", FIND, token="")[0] == 401
     status, _, raw = asked("/find", FIND)
     assert status == 200
-    assert json.loads(raw)["hits"] == [{"id": "x", "query": "masha", "from": "2026-12-18", "most": 5}]
+    assert json.loads(raw)["hits"] == [{"id": "x", "query": "masha", "from": "2026-12-18", "most": 5,
+                                        "skip": 0}]
+    assert json.loads(asked("/find", {**FIND, "skip": 40})[2])["hits"][0]["skip"] == 40
 
 
 def test_a_file_is_sent_whole_and_the_doors_copy_is_removed(asked):
@@ -373,6 +378,19 @@ def test_results_that_were_not_read_are_said_to_be_missing(google):
     google.page = PAGE.replace("</div>", '<a href="./search/Q2dZ/photo/AF1QipUnknown">?</a></div>', 1)
     said = google.door.find("masha", DAY, DAY, 10)
     assert len(said["hits"]) == 3 and said["more"] is True
+    assert google.door.find("masha", DAY, DAY, 10, 3) == {"hits": [], "more": False}
+
+
+def test_the_next_results_are_those_after_the_ones_passed_over(google):
+    pages = [google.door.find("masha", DAY, DAY, 1, skip) for skip in range(4)]
+    assert [[h["id"] for h in said["hits"]] for said in pages] == [[PHOTO], [VIDEO], [LATER], []]
+    assert [said["more"] for said in pages] == [True, True, False, False]
+
+
+def test_results_too_far_to_be_read_in_time_are_an_error_and_not_the_end(google, monkeypatch):
+    monkeypatch.setattr(google_photos, "FIND_SECONDS", 0)
+    with pytest.raises(Refused, match="narrow the dates"):
+        google.door.find("masha", DAY, DAY, 10, 40)
 
 
 def test_a_hit_outside_the_dates_is_left_out(google):

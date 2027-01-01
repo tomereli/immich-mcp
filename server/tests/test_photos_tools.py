@@ -56,7 +56,7 @@ class FakeDoor:
                 if fake.refuse:
                     return self._send(409, fake.refuse)
                 if self.path == "/find":
-                    return self._send(200, {"hits": fake.hits[:body["max"]], "more": fake.more})
+                    return self._send(200, {"hits": fake.hits[body["skip"]:][:body["max"]], "more": fake.more})
                 if fake.hold:
                     fake.hold.wait(10)
                 if body["id"] not in fake.files:
@@ -168,11 +168,19 @@ def test_find_lists_the_hits_and_shows_them_numbered(server, immich, door):
          "in_immich": None},
         {"n": 3, "id": C, "taken_at": "2026-12-18T19:32:00+02:00", "type": "photo",
          "in_immich": None}]
-    assert door.asked == [("/find", {"source": "google", "query": "masha", "max": 3,
+    assert door.asked == [("/find", {"source": "google", "query": "masha", "max": 3, "skip": 0,
                                      "date_from": "2026-12-18", "date_to": "2026-12-18"})]
     assert sheet.mimeType == "image/jpeg"
     img = Image.open(io.BytesIO(base64.b64decode(sheet.data)))
     assert img.getpixel((img.width // 4, img.height // 4))[0] > 200  # the first cell is its picture
+
+
+def test_the_next_hits_are_asked_for_and_can_be_brought(server, immich, door):
+    _library(immich)
+    said = json.loads(_find(server, max=2, skip=2)[0].text)
+    assert [(h["n"], h["id"]) for h in said["hits"]] == [(1, C)]
+    assert door.asked[0][1]["skip"] == 2
+    assert _bring(server, [C], find=False)["items"][0]["status"] == "uploaded"
 
 
 def test_a_video_at_that_second_is_not_the_photo(server, immich):

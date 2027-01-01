@@ -56,7 +56,7 @@ class ICloudPhotos:
             raise Refused("The iCloud Photos folder could not be read on the PC.", "browser") from None
 
     def find(self, query: Optional[str], start: Optional[date], end: Optional[date],
-             most: int) -> Dict[str, Any]:
+             most: int, skip: int = 0) -> Dict[str, Any]:
         found = []
         for entry in self._entries():
             stat = entry.stat(follow_symlinks=False)
@@ -67,7 +67,7 @@ class ICloudPhotos:
                 found.append((taken, entry.name, is_placeholder(getattr(stat, "st_file_attributes", 0))))
         found.sort()
         hits = []
-        for taken, name, away in found[:most]:
+        for taken, name, away in found[skip:skip + most]:
             img, shown = picture(self.folder / name, not away), None
             if img is not None:
                 buf = io.BytesIO()
@@ -75,7 +75,7 @@ class ICloudPhotos:
                 shown = base64.b64encode(buf.getvalue()).decode("ascii")
             hits.append({"id": name, "taken_at": taken.isoformat(), "picture": shown,
                          "type": "video" if MEDIA[ending(name)].startswith("video/") else "photo"})
-        return {"hits": hits, "more": len(found) > most}
+        return {"hits": hits, "more": len(found) > skip + most}
 
     def fetch(self, given: str, folder: Path) -> tuple:
         """The file itself, which Windows brings from iCloud when it is read."""

@@ -48,7 +48,7 @@ SIGN_IN_PARTS = ("www.google.com", "gds.google.com", "myaccount.google.com", ".c
 
 FIND_SECONDS = 60.0
 FIRST_RESULT_SECONDS = 15.0
-QUIET_ROUNDS = 3  # scrolls that bring nothing before the results are taken to be at their end
+QUIET_ROUNDS = 5  # scrolls that bring nothing before the results are taken to be at their end
 DOWNLOAD_START_MS = 20_000
 PASSING_MS = 10_000  # for Google's sign-in to lead back by itself, as it does to renew a session
 REMEMBERED = 2000
@@ -363,7 +363,7 @@ class GooglePhotos:
     # ---------------------------------------------------------------- the search
 
     def find(self, query: Optional[str], start: Optional[date], end: Optional[date],
-             most: int) -> Dict[str, Any]:
+             most: int, skip: int = 0) -> Dict[str, Any]:
         words = search_words(query, start, end)
         with self.browser() as context:
             page = context.new_page()
@@ -386,7 +386,7 @@ class GooglePhotos:
                 answers.insert(0, self._answer(opened.url, opened.text))
                 self.step(SEARCH)
                 try:
-                    return self._results(page, answers, start, end, most)
+                    return self._results(page, answers, start, end, most, skip)
                 finally:
                     if others:
                         log.info("the page also fetched: %s", " ".join(sorted(set(others))[:12]))
@@ -435,8 +435,8 @@ class GooglePhotos:
             {"urlPattern": HOME + "*/batchexecute*", "requestStage": "Response"}]})
 
     def _results(self, page: Any, answers: List[Answer], start: Optional[date], end: Optional[date],
-                 most: int) -> tuple:
-        """The first `most` results in the page's order, and whether there may be more.
+                 most: int, skip: int) -> tuple:
+        """`most` results in the page's order, after the first `skip`, and whether there may be more.
 
         The page says which items are results, and its data says when each was taken."""
         from playwright.sync_api import Error
@@ -479,7 +479,7 @@ class GooglePhotos:
             unread = any(given not in known for given in order)
             at_the_end = quiet >= QUIET_ROUNDS and (
                 (order and not unread) or spent > FIRST_RESULT_SECONDS)
-            if len(hits) > most or out_of_time or at_the_end:
+            if len(hits) > skip + most or out_of_time or at_the_end:
                 break
             self._still_there(page)
             page.mouse.move(800, 1200)
@@ -492,13 +492,18 @@ class GooglePhotos:
         if order and not any(given in known for given in order):
             raise Refused("Google Photos' page has changed: there are results, and this server can "
                           "no longer read them.", "browser")
-        for given, _ in hits[:most]:
+        if out_of_time and 0 < len(hits) <= skip:
+            raise Refused("There are more results than can be read in one search: narrow the dates.")
+        wanted = hits[skip:skip + most]
+        for given, _ in wanted:
             if _at(order[given], (LIBRARY,)):
                 self._found.pop(given, None)
                 self._found[given] = order[given]
         for old in list(self._found)[:-REMEMBERED]:
             del self._found[old]
-        return hits[:most], len(hits) > most or out_of_time or unread
+        # What could not be read is said to be missing, but not again past the last result:
+        # whoever asks for the next ones until there are no more would never be done.
+        return wanted, len(hits) > skip + most or out_of_time or (unread and bool(wanted or not skip))
 
     @staticmethod
     def _picture(page: Any, item: Item) -> Optional[str]:
